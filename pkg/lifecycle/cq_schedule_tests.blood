@@ -1,0 +1,372 @@
+namespace lifecycle
+
+fn stored_query(id: i64, interval: str, active: bool = true) -> ContinuousQuery {
+    ContinuousQuery {
+        id, name: "q$id", description: .None, database: "d", source_measurement: "cpu", destination_measurement: "out", query: "x", interval: interval.clone(), tag_columns: .None, retention_days: .None,
+        delete_source_after_days: .None, is_active: active, last_execution_time: .None, last_execution_status: .None, last_processed_time: .None, last_records_written: .None, created_at: "", updated_at: "",
+    }
+}
+
+const SECOND_NS: u64 = 1_000_000_000
+
+test "an interval is a duration of Go, and at least ten seconds" {
+    for (text, seconds) in [("1h", 3600u64), ("1m30s", 90), ("10s", 10), ("9s", 10), ("0s", 10), ("0", 10), ("-1h", 10), ("1ns", 10)] { assert job_interval(text) == .Some(seconds * SECOND_NS) }
+    for bad in ["1d", "", "60", "x", "1 h"] { assert job_interval(bad) is .None }
+}
+
+/// The query that begins to run at this second, or 0.
+fn due_at(jobs: view std.sync.Mutex<JobTable>, now: u64) -> i64 { match jobs.with({ mut t => t.take_due(now * SECOND_NS) }) { .Some(r) => r.id, .None => 0 } }
+
+test "a query runs once per interval, never twice at a time, and what it missed is one run" {
+    provide { std.Log.Null } {
+        let jobs = no_jobs()
+        defer end_jobs(move jobs)
+        jobs.with { mut t =>
+            t.start(stored_query(1, "1m"), 0)
+            t.start(stored_query(2, "20s"), 0)
+            t.start(stored_query(3, "1d"), 0)
+        }
+        assert jobs.with({ mut t => t.jobs.len() }) == 2
+        assert due_at(jobs, 19) == 0 && due_at(jobs, 20) == 2 && due_at(jobs, 20) == 0
+        // It still runs when its next times come, and the first one has waited longest.
+        assert due_at(jobs, 65) == 1 && due_at(jobs, 65) == 0
+        jobs.with { mut t => t.ended(2) }
+        // At 40 and 60 it ran. That is one run now, and the next one at 80 as ever.
+        assert due_at(jobs, 65) == 2
+        jobs.with { mut t => t.ended(2) }
+        assert due_at(jobs, 79) == 0 && due_at(jobs, 80) == 2
+        // The query is changed while it runs: the old run is told to end, and the new job begins its interval.
+        jobs.with { mut t =>
+            let cancel = t.signal_of(2)
+            t.cancel_old()
+            assert cancel.reason() is .None && !t.has_old(.None)
+            t.start(stored_query(2, "20s"), 85 * SECOND_NS)
+            t.cancel_old()
+            assert cancel.reason() is .Some(.ClientGone) && t.has_old(.Some(2)) && t.has_old(.None) && !t.has_old(.Some(1))
+            cancel.release()
+        }
+        // Not before the old run has ended.
+        assert due_at(jobs, 200) == 0
+        jobs.with { mut t => t.ended(2) }
+        assert due_at(jobs, 200) == 2
+    }
+}
+
+fn set(a: std.sync.Shared<std.sync.Atomic<i64>>, v: i64) { a.with({ x => x.store(v, .SeqCst) }) }
+
+/// `now` and the wall clock are what the test sets, in seconds.
+layer SetClock(at: std.sync.Shared<std.sync.Atomic<i64>>): std.sys.Clock needs { std.tasks.Tasks } {
+    fn now() -> u64 { at.with({ a => a.load(.SeqCst) }).to_u64() * SECOND_NS }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: (1_798_675_200 + at.with({ a => a.load(.SeqCst) })) * 1_000_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { std.tasks.sleep(std.time.millis(1)) ?? () }
+}
+
+/// Notes each statement. While `held` is 1 it does not answer until its run is cancelled.
+layer Aggregations.Held(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, held: std.sync.Shared<std.sync.Atomic<i64>>): Aggregations needs { std.tasks.Tasks } {
+    fn compute(statement: query.Statement, _deadline: u64, cancel: server.Cancel) -> Computed fails { ComputeError } {
+        log.with_mutex { mut l => l.push(statement.sql.clone()) }
+        while held.with({ a => a.load(.SeqCst) }) == 1 {
+            if is_ending(cancel) {
+                log.with_mutex { mut l => l.push("cancelled") }
+                fail ComputeError.Failed { text: "cancelled" }
+            }
+            std.tasks.sleep(std.time.millis(2)) ?? ()
+        }
+        Computed { columns: [], chunks: [] }
+    }
+}
+
+/// One set of jobs for all requests, unlike [[Unit]].
+layer Answers(s: Settings): server.Handler needs { Requests } {
+    fn routes(mut b: server.Routes) fails { server.RouteError } { unit_routes(mut b, s)? }
+    fn handle(mut req: server.Request) -> server.Response { Requests.handle(mut req) }
+    fn handle_inline(mut _req: server.Request) -> server.Response { server.Response.empty(597) }
+}
+
+fn admin(method: str, path: str, body: str = "") -> str needs { server.Handler, server.Gate } {
+    let r = send(method, "/api/v1/$path", "Authorization: admin\r\nContent-Type: application/json\r\n", body)
+    "${r.status} ${std.text.from_utf8_lossy(r.body.view_of())}"
+}
+
+fn query_body(name: str, sql: str, interval: str) -> str { "{\"name\":\"$name\",\"database\":\"d\",\"source_measurement\":\"cpu\",\"destination_measurement\":\"out\",\"query\":\"SELECT $sql, {start_time}, {end_time}\",\"interval\":\"$interval\"}" }
+
+/// How many statements have `what`, after waiting for at least `n` of them.
+fn statements(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, what: str, n: u64) -> u64 needs { std.tasks.Tasks } {
+    for _ in 0..500 {
+        if said(log, what) >= n { break }
+        std.tasks.sleep(std.time.millis(10)) ?? ()
+    }
+    said(log, what)
+}
+
+fn look_twice() needs { std.tasks.Tasks } { std.tasks.sleep(std.time.millis(500)) ?? () }
+
+@timeout(ms: 60000)
+test "the jobs follow the routes, and each tick needs a license" {
+    let (on, at, held) = (std.sync.Shared.new_atomic<i64>(1), std.sync.Shared.new_atomic<i64>(1000), std.sync.Shared.new_atomic<i64>(0))
+    defer { on.release_atomic(); at.release_atomic(); held.release_atomic() }
+    let (log, lines) = (std.sync.Shared.new_mutex<Vec<str>>([]), std.sync.Shared.new_mutex<Vec<str>>([]))
+    defer { log.release_mutex(); lines.release_mutex() }
+    provide { std.sys.MemFs, std.sys.Random.Live, std.tasks.PoolTasks, SetClock(at), std.Log.Kept(lines), sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, RowCounts.Named, RowRewrites.None, FileSwaps.None, storage.NameTime.Live, compaction.OpenJobs.None, compaction.Readers.None, Writers.None,
+        Aggregations.Held(log, held), RunSlots.Live, RowSink.None, query.Anchors.Stored(false), compaction.FileLocks.Live(""), auth.Access.ByToken, Tokens, Licensing(on) } {
+        let s = Settings { retention: false, continuous_queries: true, max_sql_length: 2000, queries_scheduled: true }
+        migrate(s)?
+        provide { Requests.Live(s.clone()) } { provide { Answers(s) } {
+            scope {
+                let task = fork { Requests.run_queries() }
+                wait_for_line(lines, "CQ scheduler started")
+                assert admin("GET", "schedulers").starts_with(r#"200 {"cq_scheduler":{"job_count":0,"jobs":[],"license_valid":true,"running":true},"retention_scheduler":{"enabled":false"#)
+                assert admin("POST", "continuous_queries", query_body("a", "'one'", "1h")).starts_with("201 ")
+                assert admin("POST", "continuous_queries", query_body("b", "'two'", "1s")).starts_with("201 ")
+                assert admin("GET", "schedulers").contains(r#""job_count":2,"jobs":[{"cq_id":1,"cq_name":"a","interval":"1h0m0s"},{"cq_id":2,"cq_name":"b","interval":"10s"}],"#)
+                look_twice()
+                assert said(log, "'") == 0
+                set(at, 1010)
+                assert statements(log, "'two'", 1) == 1
+                look_twice()
+                assert said(log, "'two'") == 1 && said(log, "'one'") == 0
+                // Without a license a tick does nothing, a reload is refused, and the jobs stay.
+                set(on, 0)
+                set(at, 1020)
+                wait_for_line(lines, "skipping CQ execution")
+                assert admin("POST", "schedulers/cq/reload") == r#"403 {"error":"CQ scheduler reload refused: cq: the license does not include the CQ scheduler"}"#
+                assert admin("GET", "schedulers").contains(r#""job_count":2,"#) && admin("GET", "schedulers").contains(r#""license_valid":false,"running":true"#)
+                assert said(log, "'two'") == 1
+                set(on, 1)
+                // A change while it runs: the answer comes when the old run has ended, and the interval begins anew.
+                set(held, 1)
+                set(at, 1030)
+                assert statements(log, "'two'", 2) == 2
+                assert admin("PUT", "continuous_queries/2", r#"{"query":"SELECT 'new', {start_time}, {end_time}","interval":"30s"}"#).starts_with("200 ")
+                assert said(log, "cancelled") == 1
+                set(held, 0)
+                set(at, 1059)
+                look_twice()
+                assert said(log, "'new'") == 0
+                set(at, 1060)
+                assert statements(log, "'new'", 1) == 1
+                // A delete does not wait, but the run ends.
+                set(held, 1)
+                set(at, 1090)
+                assert statements(log, "'new'", 2) == 2
+                assert admin("DELETE", "continuous_queries/2").starts_with("200 ")
+                assert statements(log, "cancelled", 2) == 2
+                assert admin("GET", "schedulers").contains(r#""job_count":1,"jobs":[{"cq_id":1,"#)
+                set(held, 0)
+                // A query that is turned off has no job. A reload finds what was changed in the file, and leaves out what it cannot read.
+                assert admin("PUT", "continuous_queries/1", r#"{"is_active":false}"#).starts_with("200 ") && admin("GET", "schedulers").contains(r#""job_count":0,"#)
+                assert (try sql.exec("UPDATE continuous_queries SET is_active = 1, interval = '20s'", [])) is .Ok(1)
+                assert admin("GET", "schedulers").contains(r#""job_count":0,"#)
+                assert admin("POST", "schedulers/cq/reload") == r#"200 {"job_count":1,"message":"CQ scheduler reloaded successfully"}"#
+                assert (try sql.exec("INSERT INTO continuous_queries (name, database, source_measurement, destination_measurement, query, interval) VALUES ('c', 'd', 'cpu', 'out', 'x', 'soon')", [])) is .Ok(1)
+                assert admin("POST", "schedulers/cq/reload").starts_with(r#"200 {"job_count":1,"#) && said(lines, "Failed to start CQ job") == 1
+                // A reload ends the runs that go on, and waits for them.
+                set(held, 1)
+                set(at, 1110)
+                assert statements(log, "'one'", 1) == 1
+                assert admin("POST", "schedulers/cq/reload").starts_with("200 ") && said(log, "cancelled") == 3
+                // The server stops during a run.
+                set(at, 1130)
+                assert statements(log, "'one'", 2) == 2
+                Requests.halt()
+                task.join_ok()
+                assert said(log, "cancelled") == 4
+                // The next run covers a window that was cut off, so the history has only the runs that ended well.
+                assert (sql.scalar<i64>("SELECT count(*) FROM continuous_query_executions WHERE status <> 'completed'", []) ?? -1) == 0 && said(lines, "failed") == 0
+            }
+        } }
+        assert said(lines, "CQ scheduler stopped") == 1
+    }
+}
+
+/// The hidden files are not known before `ready` is 1.
+layer OpenJobs.Starting(ready: std.sync.Shared<std.sync.Atomic<i64>>): compaction.OpenJobs needs { compaction.OpenJobs } {
+    fn hidden(prefix: str) -> Vec<str> fails { compaction.Busy } {
+        if ready.with({ a => a.load(.SeqCst) }) == 0 { fail compaction.Busy { prefix: "", reason: "the server starts" } }
+        compaction.OpenJobs.hidden(prefix)?
+    }
+    ..
+}
+
+@timeout(ms: 60000)
+test "no query runs before the start has settled the runs of an earlier server, nor during a pause" {
+    let (on, at, held, ready) = (std.sync.Shared.new_atomic<i64>(1), std.sync.Shared.new_atomic<i64>(1000), std.sync.Shared.new_atomic<i64>(0), std.sync.Shared.new_atomic<i64>(0))
+    defer { on.release_atomic(); at.release_atomic(); held.release_atomic(); ready.release_atomic() }
+    let (log, lines) = (std.sync.Shared.new_mutex<Vec<str>>([]), std.sync.Shared.new_mutex<Vec<str>>([]))
+    defer { log.release_mutex(); lines.release_mutex() }
+    provide { std.sys.MemFs, std.sys.Random.Live, std.tasks.PoolTasks, SetClock(at), std.Log.Kept(lines), sql.sqlite.Memory, storage.Storage.Local(hot("/s")), compaction.OpenJobs.None, OpenJobs.Starting(ready),
+        Aggregations.Held(log, held), RunSlots.Live, RowSink.None, query.Anchors.Stored(false), compaction.FileLocks.Live(""), Licensing(on) } {
+        let s = Settings { retention: false, continuous_queries: true, max_sql_length: 2000, queries_scheduled: true }
+        migrate(s)?
+        sql.exec("INSERT INTO continuous_queries (name, database, source_measurement, destination_measurement, query, interval) VALUES ('a', 'd', 'cpu', 'out', 'SELECT ''one'', {start_time}, {end_time}', '10s')", [])?
+        let jobs = no_jobs()
+        defer end_jobs(move jobs)
+        let halted = std.sync.Atomic.new(false)
+        scope {
+            let task = fork { follow_queries(s, jobs, halted) }
+            wait_for_line(lines, "CQ scheduler started")
+            set(at, 1010)
+            look_twice()
+            assert said(log, "'one'") == 0
+            set(held, 1)
+            set(ready, 1)
+            assert statements(log, "'one'", 1) == 1
+            // Somebody restores a backup: not while a run goes on.
+            assert !RunSlots.pause(std.time.seconds(0))
+            set(held, 0)
+            assert RunSlots.pause(std.time.seconds(60)) && !RunSlots.pause(std.time.seconds(0)) && !RunSlots.take(9)
+            set(at, 1020)
+            look_twice()
+            assert said(log, "'one'") == 1
+            RunSlots.resume()
+            assert statements(log, "'one'", 2) == 2 && said(lines, "failed") == 0
+            halted.store(true, .SeqCst)
+            task.join_ok()
+        }
+        // With its scope cancelled nobody waits.
+        assert RunSlots.take(1)
+        let paused = std.sync.Atomic.new(true)
+        scope {
+            let task = fork { paused.store(RunSlots.pause(std.time.seconds(1000)), .SeqCst) }
+            std.tasks.scope_token().cancel()
+            task.join_ok()
+        }
+        RunSlots.give(1)
+        assert !paused.load(.SeqCst) && RunSlots.take(1)
+    }
+}
+
+@timeout(ms: 60000)
+test "eight queries run at a time, and the others follow" {
+    let (on, at, held) = (std.sync.Shared.new_atomic<i64>(1), std.sync.Shared.new_atomic<i64>(1000), std.sync.Shared.new_atomic<i64>(1))
+    defer { on.release_atomic(); at.release_atomic(); held.release_atomic() }
+    let (log, lines) = (std.sync.Shared.new_mutex<Vec<str>>([]), std.sync.Shared.new_mutex<Vec<str>>([]))
+    defer { log.release_mutex(); lines.release_mutex() }
+    provide { std.sys.MemFs, std.sys.Random.Live, std.tasks.PoolTasks, SetClock(at), std.Log.Kept(lines), sql.sqlite.Memory, storage.Storage.Local(hot("/s")), compaction.OpenJobs.None,
+        Aggregations.Held(log, held), RunSlots.Live, RowSink.None, query.Anchors.Stored(false), compaction.FileLocks.Live(""), Licensing(on) } {
+        let s = Settings { retention: false, continuous_queries: true, max_sql_length: 2000, queries_scheduled: true }
+        migrate(s)?
+        for i in 1..=10 { sql.exec("INSERT INTO continuous_queries (name, database, source_measurement, destination_measurement, query, interval) VALUES ('q$i', 'd', 'cpu', 'out', 'SELECT ''one'', {start_time}, {end_time}', '10s')", [])? }
+        let jobs = no_jobs()
+        defer end_jobs(move jobs)
+        let halted = std.sync.Atomic.new(false)
+        scope {
+            let task = fork { follow_queries(s, jobs, halted) }
+            wait_for_line(lines, "CQ scheduler started")
+            set(at, 1010)
+            assert statements(log, "'one'", 8) == 8
+            look_twice()
+            assert said(log, "'one'") == 8
+            set(held, 0)
+            assert statements(log, "'one'", 10) == 10
+            halted.store(true, .SeqCst)
+            task.join_ok()
+        }
+    }
+}
+
+/// Runs a query as the schedule does.
+fn run_due(s: Settings, jobs: view std.sync.Mutex<JobTable>, id: i64)
+    needs { license.Gate, sql.Db, Aggregations, RunSlots, RowSink, compaction.FileLocks, query.Anchors, storage.Storage, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random }
+{
+    let cancel = server.Cancel.new()
+    run_due_query(s, jobs, QueryRun { id, name: "q$id" }, cancel)
+    cancel.release()
+}
+
+test "a run that is refused for now is told once and leaves nothing in the history, one that fails is there each time" {
+    let on = std.sync.Shared.new_atomic<i64>(1)
+    defer on.release_atomic()
+    let (log, lines) = (std.sync.Shared.new_mutex<Vec<str>>([]), std.sync.Shared.new_mutex<Vec<str>>([]))
+    defer { log.release_mutex(); lines.release_mutex() }
+    provide { SleepClock, std.sys.MemFs, std.sys.Random.Live, std.Log.Kept(lines), sql.sqlite.Memory, storage.Storage.Local(hot("/s")), std.tasks.PoolTasks, compaction.FileLocks.Live(""), RunSlots.Live, query.Anchors.Stored(false), Licensing(on), server.Gate.Open } {
+        provide { Aggregations.Noted(log, 3), RowSink.Noted(log), RunApp(log, 3) } {
+            migrate_continuous_queries()?
+            make_query("a", "cpu", "refused")
+            make_query("b", "later", "out")
+            make_query("c", "bad", "out")
+            make_query("e", "cpu", "out")
+            let s = Settings { retention: false, continuous_queries: true, max_sql_length: 2000, queries_scheduled: true }
+            let jobs = no_jobs()
+            defer end_jobs(move jobs)
+            for id in [1i64, 2] {
+                for _ in 0..3 { run_due(s, jobs, id) }
+                assert state_of(id) == "- | " && said(lines, "Scheduled CQ put off") == id.to_u64()
+            }
+            assert said(lines, "failed") == 0
+            for _ in 0..2 { run_due(s, jobs, 3) }
+            assert state_of(3).contains("failed") && said(lines, "Scheduled CQ execution failed") == 2 && said(lines, "Continuous query execution failed") == 0
+            // The query is changed while its run waits for the files of the destination.
+            let hold = compaction.FileLocks.hold("d/out/", std.time.seconds(1))?
+            jobs.with { mut t => t.running.push_linear(Running { id: 4, serial: 1, cancel: server.Cancel.new() }) }
+            let why = scope {
+                let task = fork {
+                    let cancel = jobs.with { mut t => t.signal_of(4) }
+                    let why = match run_scheduled_query(s, 4, "q4", cancel) { .Some(e) => e.text.clone(), .None => "" }
+                    cancel.release()
+                    why
+                }
+                // Its rows are staged, and the next thing is the lock.
+                assert statements(log, "d.out", 1) == 1
+                // It has no job any more.
+                jobs.with { mut t => t.cancel_old() }
+                compaction.FileLocks.release(move hold)
+                task.join_ok()
+            }
+            jobs.with { mut t => t.ended(4) }
+            assert why.contains("cancelled") && state_of(4) == "- | "
+            run_due(s, jobs, 4)
+            assert state_of(4).contains("completed")
+        }
+    }
+}
+
+test "the queries can be in a file of their own" {
+    let on = std.sync.Shared.new_atomic<i64>(1)
+    defer on.release_atomic()
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer log.release_mutex()
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, compaction.FileLocks.Live(""), RunSlots.Live, Licensing(on), Aggregations.Noted(log, 0), RowSink.None } {
+        let tmp = std.test.TempDir.with_prefix("arc-cq-own-")?
+        defer tmp.close() ?? ()
+        provide { storage.Storage.Local(hot("${tmp.path()}/data")), query.Anchors.Stored(false) } {
+            let file = "${tmp.path()}/own.db"
+            let s = Settings { retention: false, continuous_queries: true, max_sql_length: 2000, queries_scheduled: true, query_file: .Some(file.clone()) }
+            let jobs = no_jobs()
+            defer end_jobs(move jobs)
+            // Without the file nothing makes it.
+            assert change_jobs_in_file(s, jobs, .All) is .Some(_) && !queries_status(jobs).running && !(std.sys.Fs.exists(file)?)
+            migrate(s)?
+            provide { sql.sqlite.Open(file, readers: 1, busy_ms: 1000) } {
+                sql.exec("INSERT INTO continuous_queries (name, database, source_measurement, destination_measurement, query, interval) VALUES ('a', 'd', 'cpu', 'out', 'SELECT {start_time}, {end_time}', '10s')", [])?
+            }
+            assert change_jobs_in_file(s, jobs, .All) is .None && queries_status(jobs).running && queries_status(jobs).job_count == 1
+            let cancel = server.Cancel.new()
+            defer cancel.release()
+            assert run_scheduled_query(s, 1, "a", cancel) is .None
+            provide { sql.sqlite.Open(file, readers: 1, busy_ms: 1000) } { assert state_of(1).contains("completed") }
+            std.sys.Fs.remove(file)?
+            assert run_scheduled_query(s, 1, "a", cancel) is .Some(e) && e.text.contains("is gone")
+            // The jobs stay.
+            assert change_jobs_in_file(s, jobs, .All) is .Some(_) && queries_status(jobs).job_count == 1
+        }
+    }
+}
+
+test "a run does not wait for files of the destination that stay closed until a restart" {
+    provide { std.tasks.PoolTasks, std.sys.Host, compaction.FileLocks.Live("") } {
+        compaction.FileLocks.keep(compaction.FileLocks.hold("db/out/", std.time.seconds(0))?, "restart the server")
+        let cancel = server.Cancel.new()
+        defer cancel.release()
+        let began = std.sys.Clock.now()
+        let why = ""
+        let hold: Option<compaction.Hold> = try { .Some(hold_files_of("db/out/", FILES_WAIT, cancel)?) } catch {
+            compaction.Busy { reason, forever, .. } => { why = "$reason $forever"; .None }
+            std.tasks.Cancelled {} => .None
+        }
+        if move hold is .Some(h) { compaction.FileLocks.release(move h) }
+        assert why == "restart the server true"
+        assert std.sys.Clock.now() - began < LOOK_AT_CANCEL_NS.to_u64()
+    }
+}
