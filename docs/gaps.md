@@ -63,18 +63,16 @@ Each setting was given another value, one at a time. "Reads it" says that code o
 
 | What happens when it is set | Keys |
 |---|---|
-| **No effect, and nothing says so** | `delete.time_pruning`, `ingest.data_page_version`, `ingest.shard_count` |
-| No effect or a part of it, and the start says so | `continuous_query.enabled`, `ingest.max_buffered_bytes`, `ingest.max_write_bytes_in_flight`, `ingest.write_page_index`, `ingest.write_statistics`, `license.key`, `query.cancel_on_client_disconnect`, `query.empty_range_anchor_scan`, `query.file_time_pruning`, `query.file_time_pruning_margin_seconds`, `tiered_storage.enabled` |
+| **No effect, and nothing says so** | none |
+| No effect or a part of it, and the start says so | `continuous_query.enabled`, `delete.time_pruning`, `ingest.data_page_version`, `ingest.shard_count`, `ingest.write_page_index`, `ingest.write_statistics`, `license.key`, `query.cancel_on_client_disconnect`, `query.empty_range_anchor_scan`, `query.file_time_pruning`, `query.file_time_pruning_margin_seconds`, `tiered_storage.enabled` |
 | The start is refused | `backup.default_target`, `backup.target_names`, `database.extensions`, `iceberg.enabled`, `iceberg.glue.enabled`, `iceberg.rest_catalog_enabled`, `ingest.wait_visible_enabled`, `query.enable_s3_cache`, `storage.backend` |
 | Only checked or shown, by itself without an effect | `ingest.wait_visible_min_interval_ms`, `tiered_storage.cold.backend`, `tiered_storage.cold.enabled`, `tiered_storage.default_hot_max_age_days`, `tiered_storage.migration_timeout` |
 | No effect, belongs to `iceberg.enabled` | `iceberg.catalog_db_path`, `iceberg.cold_rescan_interval`, `iceberg.export_lag_table_series`, `iceberg.glue.catalog_id`, `iceberg.glue.region`, `iceberg.glue.sync_interval`, `iceberg.ingest_append_enabled`, `iceberg.ingest_export_concurrency`, `iceberg.ingest_export_interval`, `iceberg.layout`, `iceberg.load_export_min_interval`, `iceberg.min_version_age`, `iceberg.namespace_migration_dry_run`, `iceberg.namespace_prefix`, `iceberg.orphan_sweep_enabled`, `iceberg.reconcile_concurrency`, `iceberg.reconcile_interval`, `iceberg.retain_snapshots`, `iceberg.warehouse` |
-| No effect, belongs to `ingest.max_write_bytes_in_flight` | `ingest.write_admission_wait_ms` |
 | No effect, belongs to `query.enable_s3_cache` | `query.s3_cache_size`, `query.s3_cache_ttl_seconds` |
 | No effect, belongs to `storage.backend` | `storage.azure_account_key`, `storage.azure_account_name`, `storage.azure_connection_string`, `storage.azure_container`, `storage.azure_endpoint`, `storage.azure_prefix`, `storage.azure_sas_token`, `storage.azure_use_managed_identity`, `storage.gcs_bucket`, `storage.gcs_credentials_file`, `storage.gcs_endpoint`, `storage.gcs_prefix` |
-| No effect, belongs to `tiered_storage.cold.enabled` | `tiered_storage.cold.azure_account_key`, `tiered_storage.cold.azure_account_name`, `tiered_storage.cold.azure_connection_string`, `tiered_storage.cold.azure_container`, `tiered_storage.cold.azure_endpoint`, `tiered_storage.cold.azure_prefix`, `tiered_storage.cold.azure_sas_token`, `tiered_storage.cold.azure_use_managed_identity`, `tiered_storage.cold.gcs_bucket`, `tiered_storage.cold.gcs_credentials_file`, `tiered_storage.cold.gcs_endpoint`, `tiered_storage.cold.gcs_prefix`, `tiered_storage.cold.s3_access_key`, `tiered_storage.cold.s3_bucket`, `tiered_storage.cold.s3_ca_cert_file`, `tiered_storage.cold.s3_endpoint`, `tiered_storage.cold.s3_path_style`, `tiered_storage.cold.s3_prefix`, `tiered_storage.cold.s3_region`, `tiered_storage.cold.s3_secret_key`, `tiered_storage.cold.s3_use_ssl` |
-| No effect, belongs to `tiered_storage.enabled` | `tiered_storage.migration_batch_size`, `tiered_storage.migration_history_retention_days`, `tiered_storage.migration_max_concurrent` |
+| No effect, belongs to `tiered_storage.cold.enabled` | `tiered_storage.cold.azure_account_key`, `tiered_storage.cold.azure_account_name`, `tiered_storage.cold.azure_connection_string`, `tiered_storage.cold.azure_container`, `tiered_storage.cold.azure_endpoint`, `tiered_storage.cold.azure_prefix`, `tiered_storage.cold.azure_sas_token`, `tiered_storage.cold.azure_use_managed_identity`, `tiered_storage.cold.gcs_bucket`, `tiered_storage.cold.gcs_credentials_file`, `tiered_storage.cold.gcs_endpoint`, `tiered_storage.cold.gcs_prefix` |
 | No effect in Go Arc either, or only in a cluster | `cache.default_ttl`, `cache.enabled`, `cache.max_size_mb`, `compaction.completion_dir`, `compaction.completion_orphan_timeout_ms`, `compaction.completion_watcher_interval_ms`, `database.enable_wal` |
-| The port reads it | the other 128 |
+| The port reads it | the other 143 |
 
 <!-- end settings -->
 
@@ -94,9 +92,9 @@ Both servers show the same names. So a dashboard loads, but an alert on a metric
 
 <!-- begin metrics: written by scripts/gaps.py -->
 
-Shown by both, and moved by the jobs only in Go Arc (Iceberg, which is on only there, is left out): `arc_gc_cycles_total`, `arc_ingest_publish_delay_max_seconds`, `arc_ingest_publish_delay_seconds_count`, `arc_ingest_publish_delay_seconds_sum`. Fields of `/api/v1/metrics` that only Go Arc has: none.
+Shown by both, and moved by the jobs only in Go Arc (Iceberg, which is on only there, is left out): `arc_gc_cycles_total`, `arc_goroutines`. Fields of `/api/v1/metrics` that only Go Arc has: none.
 
-Shown by the port, but nothing in its source ever changes them, without those that are only for a cluster, edge sync or Flight SQL: `arc_backup_skipped_files`, `arc_buffer_memory_limit_bytes`, `arc_buffer_memory_pressure`, `arc_compaction_copy_fallback_total`, `arc_compaction_manifests_parked_unparseable_total`, `arc_iceberg_export_backlog_files_total`, `arc_iceberg_export_lag_seconds`, `arc_iceberg_export_pending_seconds`, `arc_iceberg_files_left_out`, `arc_iceberg_ingest_append_fallbacks_total`, `arc_iceberg_ingest_append_files_total`, `arc_iceberg_ingest_appends_total`, `arc_iceberg_load_fresh_total`, `arc_iceberg_vanished_passes_total`, `arc_ingest_ambiguous_writes_abandoned_total`, `arc_ingest_ambiguous_writes_recorded_total`, `arc_ingest_ambiguous_writes_removed_total`, `arc_ingest_flush_failure_latch_age_seconds`, `arc_ingest_future_stamped_rows_total`, `arc_ingest_publish_delay_max_seconds`, `arc_ingest_publish_delay_seconds`, `arc_ingest_wait_visible_over_resolved_total`, `arc_ingest_wait_visible_seconds`, `arc_ingest_wait_visible_total`, `arc_ingest_wait_visible_waiters`, `arc_ingest_write_admission_rejections_total`, `arc_ingest_write_admission_waits_total`, `arc_ingest_write_bytes_in_flight`, `arc_prometheus_remote_write_bytes_total`, `arc_prometheus_remote_write_errors_total`, `arc_prometheus_remote_write_records_total`, `arc_prometheus_remote_write_requests_total`, `arc_query_file_time_pruning_anomalous_kept_total`, `arc_query_file_time_pruning_cap_fallback_total`, `arc_query_file_time_pruning_expanded_total`, `arc_query_file_time_pruning_files_dropped_total`, `arc_query_file_time_pruning_files_listed_total`, `arc_query_file_time_pruning_nothing_dropped_total`, `arc_query_file_time_pruning_passes_total`, `arc_query_file_time_pruning_zero_survivors_total`, `arc_storage_invalid_path_quarantined_total`, `arc_storage_unaddressable_files`, `arc_tiering_cold_rows_missing_objects`, `arc_tiering_cold_rows_missing_objects_hot_copy`.
+Shown by the port, but nothing in its source ever changes them, without those that are only for a cluster, edge sync or Flight SQL: `arc_backup_skipped_files`, `arc_compaction_copy_fallback_total`, `arc_iceberg_export_backlog_files_total`, `arc_iceberg_export_lag_seconds`, `arc_iceberg_export_pending_seconds`, `arc_iceberg_ingest_append_fallbacks_total`, `arc_iceberg_ingest_append_files_total`, `arc_iceberg_ingest_appends_total`, `arc_iceberg_load_fresh_total`, `arc_iceberg_vanished_passes_total`, `arc_ingest_ambiguous_writes_abandoned_total`, `arc_ingest_ambiguous_writes_recorded_total`, `arc_ingest_ambiguous_writes_removed_total`, `arc_ingest_future_stamped_rows_total`, `arc_ingest_wait_visible_over_resolved_total`, `arc_ingest_wait_visible_seconds`, `arc_ingest_wait_visible_total`, `arc_ingest_wait_visible_waiters`, `arc_prometheus_remote_write_bytes_total`, `arc_prometheus_remote_write_errors_total`, `arc_prometheus_remote_write_records_total`, `arc_prometheus_remote_write_requests_total`, `arc_query_file_time_pruning_anomalous_kept_total`, `arc_query_file_time_pruning_cap_fallback_total`, `arc_query_file_time_pruning_expanded_total`, `arc_query_file_time_pruning_files_dropped_total`, `arc_query_file_time_pruning_files_listed_total`, `arc_query_file_time_pruning_nothing_dropped_total`, `arc_query_file_time_pruning_passes_total`, `arc_query_file_time_pruning_zero_survivors_total`, `arc_storage_invalid_path_quarantined_total`, `arc_storage_unaddressable_files`, `arc_tiering_cold_rows_missing_objects`, `arc_tiering_cold_rows_missing_objects_hot_copy`.
 
 <!-- end metrics -->
 
@@ -106,7 +104,7 @@ The lines are JSON with the same fields, but **mostly other words**: an alert on
 
 <!-- begin log: written by scripts/gaps.py -->
 
-Go Arc's source has 1177 messages of the levels warn, error and fatal; 119 of them are in the port word for word. From the jobs, Go Arc logs 145 different messages of level info or above, the port 44, and 31 are the same.
+Go Arc's source has 1177 messages of the levels warn, error and fatal; 122 of them are in the port word for word. From the jobs, Go Arc logs 145 different messages of level info or above, the port 46, and 34 are the same.
 
 <!-- end log -->
 
@@ -137,8 +135,6 @@ Cases that are recorded from Go Arc and do not run against the port. `delete/tim
 | `backup/staged-by-the-other` | one engine stages arc.db, the other applies it |
 | `backup/staged-by-the-other+live` | one engine stages arc.db, the other applies it |
 | `delete/time-in-the-path` | what Go Arc does: it reads only files whose path is in the time range of the clause. Stays todo: the port reads every file on purpose, see time-in-the-path-off |
-| `metrics/prometheus` | GET /metrics after start, and after writes, a flush and queries that work and fail |
-| `metrics/json` | the JSON routes after the same requests |
 | `prometheus/write` | series, labels, special values, staleness markers and times |
 | `prometheus/dropped-series` | a series that cannot be stored is named, and the others are written |
 | `prometheus/refusals` | headers, Snappy blocks and protobuf that are refused |
@@ -146,12 +142,6 @@ Cases that are recorded from Go Arc and do not run against the port. `delete/tim
 | `prometheus/type-conflict` | a measurement that line protocol wrote with other types |
 | `prometheus/limits` | the decoded size, and labels repeated in every sample, count against server.max_payload_size |
 | `prometheus/log` | rows that only the write-ahead log holds when the server is killed |
-| `swap/rows+live` | several measurements and hours, NULLs, late rows, a new column and one that changes its type |
-| `swap/killed` | each engine is killed with rows only in its log, and the next one recovers them |
-| `swap/killed+live` | each engine is killed with rows only in its log, and the next one recovers them |
-| `swap/compacted+live` | a compacted day, read and then written to again, late |
-| `swap/compacted-again` | hours compacted by one engine, again with late rows by the other, then the day, and what comes later still |
-| `swap/compacted-again+live` | hours compacted by one engine, again with late rows by the other, then the day, and what comes later still |
 
 <!-- end cases -->
 
@@ -264,13 +254,13 @@ What no case covers yet is listed in [conformance.md](spec/conformance.md).
 | POST | `/api/v1/schedulers/cq/reload` | admin | yes |
 | POST | `/api/v1/schedulers/retention/trigger` | admin | yes |
 | GET | `/api/v1/tiering/files` | admin | yes |
-| POST | `/api/v1/tiering/migrate` | admin | **no** |
+| POST | `/api/v1/tiering/migrate` | admin | yes |
 | GET | `/api/v1/tiering/policies` | admin | yes |
 | DELETE | `/api/v1/tiering/policies/:database` | admin | yes |
 | GET | `/api/v1/tiering/policies/:database` | admin | yes |
 | PUT | `/api/v1/tiering/policies/:database` | admin | yes |
 | GET | `/api/v1/tiering/policies/:database/effective` | admin | yes |
-| POST | `/api/v1/tiering/reconcile` | admin | **no** |
+| POST | `/api/v1/tiering/reconcile` | admin | yes |
 | POST | `/api/v1/tiering/scan` | admin | yes |
 | GET | `/api/v1/tiering/stats` | admin | yes |
 | GET | `/api/v1/tiering/status` | admin | yes |
