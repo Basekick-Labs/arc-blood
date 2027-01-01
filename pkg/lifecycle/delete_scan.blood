@@ -9,11 +9,16 @@ pub struct AffectedFile { pub key: str, pub rows: i64 }
 
 struct DataFile { key: str, path: str }
 
+/// A file in cold storage. `rows`: all of its rows, when the list says so.
+struct FarFile { key: str, path: str, rows: Option<i64> }
+
 /// What a delete looks at.
 struct TableNow {
     files: Vec<DataFile> = []
-    /// A query with this condition also reads files in cold storage, which a delete cannot change yet.
-    has_cold: bool = false
+    /// Those in cold storage that a query with this condition reads too. A delete removes such a file whole, or not at all.
+    far: Vec<FarFile> = []
+    /// Why nobody can read those, if that is known already.
+    no_store: str = ""
     /// Files without rows that have the columns of those in cold storage, see [[RowCounts.matching]].
     types: Vec<str> = []
 }
@@ -21,9 +26,9 @@ struct TableNow {
 /// Finds the files that have rows matching `condition`, in the order of their keys. Go Arc:
 /// `scanFiles` in `internal/api/delete.go`.
 ///
-/// `dir` is for [[TableNow.types]], and is removed. The second answer is [[TableNow.has_cold]].
-pub fn affected_files(database: str, measurement: str, condition: str, dir: str, cancel: server.Cancel) -> (Vec<AffectedFile>, bool)
-    needs { Store, RowCounts, query.Anchors, ingest.ColdTypes, storage.Storage, compaction.OpenJobs, compaction.Readers, std.sys.Fs, std.Log } fails { DeleteRefused }
+/// `dir` is for [[TableNow.types]], and is removed.
+pub fn affected_files(database: str, measurement: str, condition: str, dir: str, cancel: server.Cancel) -> Affected
+    needs { Store, RowCounts, ColdFiles, query.Anchors, ingest.ColdTypes, storage.Storage, compaction.OpenJobs, compaction.Readers, std.sys.Fs, std.Log } fails { DeleteRefused }
 {
     // Like a query: no job removes a file that is being counted.
     let reading = compaction.Readers.enter(["$database/$measurement/"])
@@ -32,20 +37,94 @@ pub fn affected_files(database: str, measurement: str, condition: str, dir: str,
     let table = Table { database: database.clone(), measurement: measurement.clone() }
     let anchor = anchor_of(database, measurement)?
     let now = current_files(table, anchor, condition, dir, cancel)?
-    (affected_of(table, anchor, now, condition, cancel)?, now.has_cold)
+    affected_of(table, anchor, now, condition, cancel)?
 }
 
-fn affected_of(table: Table, anchor: Option<str>, now: TableNow, condition: str, cancel: server.Cancel) -> Vec<AffectedFile>
-    needs { Store, RowCounts, storage.Storage } fails { DeleteRefused }
+fn affected_of(table: Table, anchor: Option<str>, now: TableNow, condition: str, cancel: server.Cancel) -> Affected
+    needs { Store, RowCounts, storage.Storage, std.Log } fails { DeleteRefused }
 {
-    [AffectedFile { key: now.files[f.file].key.clone(), rows: f.rows } for f in count_matching(table, anchor, now, condition, cancel)?]
+    let out = Affected {}
+    if !now.far.is_empty() {
+        out.not_examined = now.no_store.clone()
+        if out.not_examined.is_empty() {
+            match try count_far(table, anchor, now, condition, mut out, cancel) {
+                .Ok(_) => return out,
+                .Err(.Stopped) => fail stopping(),
+                .Err(.Far { why, detail }) => {
+                    std.Log.error("Cannot count the rows of files in cold storage for a delete", [.Str("database", table.database), .Str("measurement", table.measurement), .Str("error", detail)])
+                    out = Affected { not_examined: why.clone() }
+                },
+                // No file has the column, so none has such a row.
+                .Err(.NoColumn) => return out,
+                .Err(.Refused { text }) => fail unusable_clause(text),
+                .Err(.Hidden { column }) => fail hiding_column(column),
+                // A query with this condition fails, so nothing may be deleted. The hot files are asked first, because they have words for it.
+                .Err(.Binder { .. }) => {
+                    let _ = count_matching(table, anchor, now, condition, cancel)?
+                    return Affected {}
+                },
+                .Err(.Failed { text }) => {
+                    let _ = count_matching(table, anchor, now, condition, cancel)?
+                    fail not_found_files("could not count the rows of the table: $text")
+                },
+            }
+        }
+    }
+    out.hot = [AffectedFile { key: now.files[f.file].key.clone(), rows: f.rows } for f in count_matching(table, anchor, now, condition, cancel)?]
+    out
+}
+
+/// What a delete would do.
+pub struct Affected {
+    pub hot: Vec<AffectedFile> = []
+    /// Files in cold storage in which every row matches.
+    pub whole: Vec<AffectedFile> = []
+    /// Those where only some do. They stay.
+    pub part: Vec<AffectedFile> = []
+    /// Those whose list says another number of rows than the file itself. They stay, because one of the two is wrong.
+    pub unclear: Vec<AffectedFile> = []
+    /// Why the files in cold storage were not looked at, or "".
+    pub not_examined: str = ""
+}
+
+/// What is deleted, for the limits.
+fn Affected.going(a: Affected) -> Vec<AffectedFile> {
+    let all = a.hot.clone()
+    for f in a.whole { all.push(f.clone()) }
+    all
+}
+
+/// How long a count that reads files in cold storage may take: as long as a query may by default. The delete then goes on without them.
+const FAR_LIMIT: std.time.Duration = std.time.seconds(300)
+
+/// Counts hot and cold files with one statement, so that the condition means for both what it means in a query.
+fn count_far(table: Table, anchor: Option<str>, now: TableNow, condition: str, mut out: Affected, cancel: server.Cancel) needs { RowCounts, storage.Storage } fails { CountError } {
+    let paths = [f.path.clone() for f in now.files]
+    for f in now.far { paths.push(f.path.clone()) }
+    let reads = FarReads { hot: root_of(.Hot), cold: root_of(.Cold), limit: FAR_LIMIT }
+    let found = RowCounts.matching_far(table, anchor, paths, condition, reads, cancel)?
+    found.sort_by(|a, b| a.file.cmp(b.file))
+    let hot = now.files.len()
+    for f in found { if f.file < hot { out.hot.push(AffectedFile { key: now.files[f.file].key.clone(), rows: f.rows }) } }
+    let far = [f for f in found if f.file >= hot]
+    if far.is_empty() { return }
+    // What is deleted here cannot come back, so the list alone does not decide how many rows a file has.
+    let stored = RowCounts.stored([paths[f.file].clone() for f in far], reads, cancel)?
+    let all: Map<u64, i64> = Map.new()
+    for s in stored { all.insert(far[s.file].file, s.rows) }
+    for f in far {
+        let listed = now.far[f.file - hot]
+        let file = AffectedFile { key: listed.key.clone(), rows: f.rows }
+        let rows = all.get_cloned(f.file) ?? -1
+        if f.rows < rows { out.part.push(file) } else if f.rows == rows && (listed.rows ?? rows) == rows { out.whole.push(file) } else { out.unclear.push(file) }
+    }
 }
 
 /// The files that a query of the measurement with this condition reads now, all of them and no others. The
 /// types of its columns come from these, and the delete must remove exactly the rows that the query returns.
-/// Those in cold storage are only noted, and their columns are written to `dir`.
+/// The columns of those in cold storage are written to `dir`.
 fn current_files(table: Table, anchor: Option<str>, condition: str, dir: str, cancel: server.Cancel) -> TableNow
-    needs { Store, RowCounts, ingest.ColdTypes, storage.Storage, std.sys.Fs, compaction.OpenJobs, std.Log } fails { DeleteRefused }
+    needs { Store, RowCounts, ColdFiles, query.Anchors, ingest.ColdTypes, storage.Storage, std.sys.Fs, compaction.OpenJobs, std.Log } fails { DeleteRefused }
 {
     let prefix = "${table.database}/${table.measurement}/"
     let times = RowCounts.times(table, anchor, condition, cancel) catch {
@@ -59,6 +138,10 @@ fn current_files(table: Table, anchor: Option<str>, condition: str, dir: str, ca
         if view.refuse is .Some(why) && view.elsewhere is .None { fail DeleteRefused { status: 503, text: "Delete rejected: $why" } }
         let far = view.elsewhere.clone() ?? compaction.ElsewhereView {}
         let cold = ingest.ColdTypes.of(table.database, table.measurement)
+        // From the moment of the view, which is asked again below.
+        let listed = if far.files.is_empty() { no_cold_files(prefix) } else {
+            ColdFiles.table("${table.database}/${table.measurement}") catch { e => fail DeleteRefused { status: 503, text: "Delete rejected: ${e.why}" } }
+        }
         let keys = Store.list(prefix, NO_DEADLINE) catch { e => fail not_found_files("failed to list files: ${full(e)}") }
         // Leaving one out would leave rows behind that the answer calls deleted.
         let unusable = Store.list_unusable(prefix, NO_DEADLINE) catch { e => fail not_found_files("failed to list files: ${full(e)}") }
@@ -81,13 +164,21 @@ fn current_files(table: Table, anchor: Option<str>, condition: str, dir: str, ca
                 let path = path_of(key)?
                 files.push(DataFile { key: key.clone(), path: version_of(versions, key) ?? path })
             }
-            let has_cold = !chosen.far.is_empty()
-            let types = if has_cold && !files.is_empty() { cold_columns(chosen.far, cold, dir)? } else { [] }
-            return TableNow { files, has_cold, types }
+            let types = if !chosen.far.is_empty() && !files.is_empty() { cold_columns(chosen.far, cold, dir)? } else { [] }
+            let store = root_of(.Cold)
+            return TableNow { files, far: far_files(chosen.far, listed, store), no_store: if store.is_empty() { NO_STORE.clone() } else { "" }, types }
         }
         // A file went, or a job began or ended meanwhile.
         if is_ending(cancel) { fail stopping() }
     }
+}
+
+fn root_of(id: storage.StoreId) -> str needs { storage.Storage } { if storage.Storage.configured(id) is .Some(i) { i.root.clone() } else { "" } }
+
+fn far_files(chosen: Vec<compaction.ElsewhereFile>, listed: ColdTable, store: str) -> Vec<FarFile> {
+    let rows: Map<str, i64> = Map.new()
+    for i: u64 in 0..listed.keys.len() { if listed.rows[i] is .Some(n) { rows.insert(listed.keys[i].clone(), n) } }
+    [FarFile { key: f.key.clone(), path: "$store${f.object}", rows: rows.get_cloned(f.key) } for f in chosen]
 }
 
 fn path_of(key: str) -> str needs { storage.Storage } fails { DeleteRefused } {
@@ -148,6 +239,10 @@ fn client_text(reason: str) -> str needs { storage.Storage } {
     if root.is_empty() { text } else { text.replace(root, "") }
 }
 
+fn unusable_clause(text: str) -> DeleteRefused needs { storage.Storage } { refused(400, "the WHERE clause cannot be used: $text") }
+
+fn hiding_column(column: str) -> DeleteRefused needs { storage.Storage } { refused(400, "a column of the table is named ${gocompat.quote(std.bytes.of_str(column).view_of())}, which is DuckDB's own name for the place of a row; such a table cannot be deleted from by rows") }
+
 /// The rows of each file that a query with the same condition returns. A condition that fits no file,
 /// such as one with a column that none has, matches nothing.
 fn count_matching(table: Table, anchor: Option<str>, now: TableNow, condition: str, cancel: server.Cancel) -> Vec<FileRows>
@@ -158,8 +253,9 @@ fn count_matching(table: Table, anchor: Option<str>, now: TableNow, condition: s
     let found = RowCounts.matching(table, anchor, [f.path.clone() for f in files], now.types, condition, cancel) catch {
         CountError.NoColumn => return [],
         CountError.Stopped => fail stopping(),
-        CountError.Refused { text } => fail refused(400, "the WHERE clause cannot be used: $text"),
-        CountError.Hidden { column } => fail refused(400, "a column of the table is named ${gocompat.quote(std.bytes.of_str(column).view_of())}, which is DuckDB's own name for the place of a row; such a table cannot be deleted from by rows"),
+        CountError.Refused { text } => fail unusable_clause(text),
+        CountError.Hidden { column } => fail hiding_column(column),
+        CountError.Far { why, .. } => fail not_found_files(why),
         CountError.Binder { text } => {
             let kinds = RowCounts.one_per_schema([f.path.clone() for f in files], cancel) catch {
                 CountError.Stopped => fail stopping(),

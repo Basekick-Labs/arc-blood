@@ -113,7 +113,7 @@ The file is parsed as a whole before anything is written, and all its rows are o
 | 5 | the file is over `ingest.max_import_size`, or breaks off | 413 as in section 2; 400 `failed to read uploaded file: unexpected EOF` |
 | 6 | no bytes | 400 `file is empty` |
 | 7 | the database is being deleted, or the buffer takes no imports now: 18b to 18d of section 2, before the work of reading | the same |
-| 7b | as many Parquet files are read as may write at once, for longer than `ingest.import_queue_timeout_ms` | 503 `import rejected (retry): other Parquet imports kept the reader busy for ingest.import_queue_timeout_ms; nothing was written, retry`, `X-Arc-Ingest-Refused: import_queue`, `Retry-After: 5` |
+| 7b | as many Parquet files are read as may be at once, or an import before this one waits to read alone, for longer than `ingest.import_queue_timeout_ms` | 503 `import rejected (retry): other Parquet imports kept the reader busy for ingest.import_queue_timeout_ms; nothing was written, retry`, `X-Arc-Ingest-Refused: import_queue`, `Retry-After: 5` |
 | 7c | the upload can't be written to the disk, or DuckDB does not start | 503 `import rejected (retry): cannot write the temporary file: <why>; nothing was imported`, or `...: the reader of Parquet files cannot be started; nothing was written` |
 | 8 | it does not end with a Parquet footer that can be read | 422 `failed to read parquet file: <why>` |
 | 9 | the names of its columns | 14 of section 2 |
@@ -181,18 +181,46 @@ the answer of row 20 after, and that of row 21 once all rows are written and it 
 
 A TLE import holds the upload, what it unpacks to, the satellites and the batch made from them.
 
-A Parquet file is read by DuckDB, in an instance that only imports use:
+A Parquet file is read by DuckDB, in a process of its own for each import: `arc read-parquet`, the server's own program, which the server starts and ends. A damaged file can
+end that process, and not the server. This keeps a crash apart. It is no wall against a program that someone else controls: the process has the user and the rights of the server. Where the system ends all processes of a container
+when one of them runs out of memory, as Kubernetes does with cgroup v2, a reader that takes too much still ends the server. **[diff]** CSV, line protocol and TLE don't go through DuckDB and are read in the server.
 
-- It opens at the first import. It has one thread of its own, no network, no extensions, no access to files but the
-  directory of the uploads, and a locked configuration. One thread also when `database.thread_count` or the license
-  allows only one for queries.
-- Its memory comes out of `database.memory_limit`: a quarter of it, at most 512 MB, and queries get the rest from the start.
-  Without that setting it is an eighth of what DuckDB takes for queries, at most 512 MB. The log names both values at the start.
-  Imports that run at the same time share it. Rows that are read and not written yet are outside of it, as with CSV.
-- The upload is written to `<database.temp_directory>/import/<random>.parquet`, mode 0600 in a directory of mode 0700, and removed
-  when the import ends. What a killed server left there is removed at the next start.
-- As many files are read at once as imports may write at once. The check of a file counts, the wait for the store does not.
-- After an internal error DuckDB can't be used any more: the instance is closed when its last import has ended, and the next one gets a new one. An import that then needs another statement gets 503 `import rejected (retry): <what>: another file made the reader of Parquet files start again`, `Retry-After: 1`.
+- DuckDB has one thread there, no network, no extensions, no access to files but those of this import, and a locked configuration. One thread also when `database.thread_count`
+  or the license allows only one for queries.
+- Its memory comes out of `database.memory_limit`: a quarter of it, at most 512 MB, and queries get the rest from the start. Without that setting it is an eighth of what DuckDB
+  takes for queries, at most 512 MB. The log names both values at the start, how many readers there may be, and what each may use.
+- As many files are read at once as imports may write at once (`ingest.import_write_concurrency`), but no more than there are 128 MB for each, and at least one. Each gets an
+  equal part of the memory, whether the others run or not, so all of them together never get more than it. With the default of one import at a time it has all of it.
+- A file that needs more than its part is read again alone, with all of the memory, as long as none of its rows is written. So it is refused for its size (413) only when it would
+  be refused as the only one. That is so when DuckDB says that its memory is used up, or when 45 MB, 0.12 MB for each column and 4.5 times the largest text of 2,048 rows are more
+  than its part: the process holds that beside what DuckDB counts.
+- Who comes first is served first, for a reader and then for the turn to write. An import that waits to read alone lets the readers before it end, and nobody behind it starts. Each wait ends
+  after `ingest.import_queue_timeout_ms` with the 503 of row 7b or 18 and nothing written, also for a large file whose predecessors take longer. Until then the client sees an open request.
+  A wait also ends when the client closes the connection, or only its sending side, with a 503 and `Retry-After: 1`: who sends the file again would have its rows twice. **[diff]**
+- What the import has read and not written yet is outside of this memory, as with CSV.
+- Each import has a directory `<database.temp_directory>/import/<random>`, mode 0700, with the upload, mode 0600, and what DuckDB puts on the disk. It is removed when the import
+  ends. What a killed server left there is removed at the next start, once it is a minute old. A server holds a lock on `.reader.lock` in each directory that it uses, so another one with the same temporary directory leaves it alone.
+- The process inherits standard input, output and error, and nothing else of the server: no socket, no database, no log, no file of the storage. Of the environment it gets only
+  `LD_LIBRARY_PATH`, `MALLOC_ARENA_MAX` and `GLIBC_TUNABLES`.
+- On Linux it sets its `oom_score_adj` to 1000, so that the system ends it before the server when memory runs out. The import gets 503 and can be sent again.
+- It leaves no core file when it crashes, which would hold what the client sent.
+- When the server ends in any way, the process ends too: it sees the end of its standard input. SIGTERM, SIGINT, SIGHUP and SIGQUIT do nothing to it, because a service manager may send them to all processes, and an import that is under way still comes to its end. A server that stops, or an import that is broken off, kills it.
+- How it ends decides the answer. `<what>` is `failed to read parquet file` or `failed to read parquet table`:
+
+  | The process | Answer |
+  |---|---|
+  | ends by SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE or SIGTRAP, also when it aborts itself for want of memory or threads | 422 `<what>: the reader crashed while it read the file, which may be damaged` |
+  | DuckDB says it had an internal error | 422 `<what>: the file is damaged` |
+  | gives nothing, or takes no request, for five minutes while the import waits for it, and one second more for each megabyte of the upload | 422 `<what>: reading it does not get on for <n> seconds`; it is killed |
+  | ends by another signal: from outside, or for want of memory | 503 `import rejected (retry): <what>: the reader of Parquet files was ended from outside, or for want of memory`, `Retry-After: 1` |
+  | ends before DuckDB is open there, in any way | 503 as in row 7c |
+  | ends with an exit code and without a complete answer, or gives something that is no answer | 500 `<what>: the reader of Parquet files failed`, or `... gave no valid answer` |
+  | DuckDB finds no room on the disk | 503 `import rejected (retry): <what>: no space left in database.temp_directory`, `Retry-After: 5` |
+
+  The log names the signal or the exit code each time, with the last known lines of its standard error, without numbers and without what stands in quotes. An error of Blood's own code ends the
+  process with exit code 101, so it is a 500. Only when that code uses up its stack it is a SIGSEGV, which nobody can tell from a damaged file.
+- The time without an answer starts again with each piece that arrives, and the time that the import needs for its own work does not count. So the size of a file doesn't matter where rows arrive. Only
+  the check of text values and the first answer of a statement come after work on the whole file or a row group. The first pass as a whole may take an hour.
 - The first pass decodes every column, so that damage anywhere in the file is found before a row is written. It takes the values only of
   the columns that can hold something to refuse: the time, dates, large unsigned integers, nanoseconds with a zone, decimals, and bytes
   that are text or not. Of other text it takes the lengths, and no more than 2,048 rows of text can be read at once: the limits of
@@ -200,7 +228,7 @@ A Parquet file is read by DuckDB, in an instance that only imports use:
   Go Arc's first pass reads only the columns that it looks at, so a file with damage in another one is imported in part there. **[diff]**
 - When a file has several faults, the one in the first chunk of rows is told, about: text that is too large comes before other faults of its chunk, and
   damage before the faults of up to two chunks in front of it. Large text among the texts whose values are taken comes before all.
-- The import gets each answer of DuckDB as frames of bytes, and checks every length and offset in them before it uses one. An answer is complete only with its last
+- The answers come over the pipe as frames of bytes. The import checks every length and offset in them before it uses one. An answer is complete only with its last
   frame, which says how many chunks and rows there were. Without it, or with other numbers, the import fails.
 - While a chunk is checked or written, DuckDB makes the next ones. So its thread and that of the import work at the same time. The rows stay in order, and
   DuckDB holds up to two chunks beside the one in work. A chunk has at most 2,048 rows, and ends with its row group.
@@ -209,7 +237,7 @@ A Parquet file is read by DuckDB, in an instance that only imports use:
 
 **Known limit, memory of the process.** The rows that an import has read count against its window of 128 MB, and those that wait in the
 buffer against 256 MB for each import, or `ingest.max_buffered_bytes`; both with about what they take in memory. Beside them there are the
-upload, DuckDB's share, one batch, the files that are being written, and what the C library keeps, so there is no fixed limit for the
+upload, DuckDB's share in its own process, one batch, the files that are being written, and what the C library keeps, so there is no fixed limit for the
 process. Measured on Linux with glibc and 6 processors, with a Parquet file of 45 MB, 300,000 rows and 300 text columns, the highest
 resident size of the server in three runs each:
 
@@ -217,21 +245,24 @@ resident size of the server in three runs each:
 |---|---|---|
 | 2 GB | the system ends the server | 1.1 to 1.3 GB |
 | 4 GB | not measured | 1.5 to 2.0 GB |
-| 10 GB | 3.2 GB | the same |
+| 10 GB | 3.2 GB | not measured with the rule below |
 
-glibc keeps up to eight heaps for each processor, and memory that is free in one of them is of no use to a thread with another. With less
-than 8 GB of memory the server lets it keep one for each GB, and at least two. The memory is that of the machine, or the limit of the
-control group or of one above it when that is lower. The default stays from 8 GB on, when the memory is not known, and when
-`MALLOC_ARENA_MAX` or `GLIBC_TUNABLES` sets a number. The log says at the start what was chosen and why: `Heaps of the C library`, where
-`limit` 0 is none of ours.
+glibc keeps up to eight heaps for each processor, and memory that is free in one of them is of no use to a thread with another. The server
+lets it keep four for each processor, with less than 8 GB of memory at most one for each GB, and at least two. A quota of the control group counts like fewer processors. The memory is that of the
+machine, or the limit of the control group or of one above it when that is lower. `MALLOC_ARENA_MAX` or `GLIBC_TUNABLES` with a number goes
+before that. The log says at the start what was chosen and why: `Heaps of the C library`, where `limit` 0 is none of ours.
 
-Fewer heaps can cost speed. MessagePack writes with 6 processors and 16 connections, in rounds with other work on the machine, rows per
-second against the default of the same round:
+Measured on 4 processors and 16 GB (a runner of GitHub's with nothing else to do). Small queries from 64 clients at once, the mean of four runs in changing order, and the peak of the memory
+in MB while 8 connections write with the log off and at most 100 MB wait ([ingest.md](ingest.md)), two runs each:
 
-| Heaps | Median | Rounds |
-|---|---|---|
-| 2 | 12 % fewer | 26 % fewer, 18 % fewer, 13 % fewer, 11 % fewer, 4 % more, 7 % more |
-| 6 | 10 % fewer | 38 % fewer, 33 % fewer, 10 % fewer, 9 % fewer, 8 % fewer, 13 % more |
+| Heaps | Queries per second | MessagePack | Line protocol |
+|---|---|---|---|
+| 4 | 1020 | 309, 312 | 252, 251 |
+| 8 | 1066 | 350, 338 | 291, 298 |
+| 16 | 1091 | 377, 378 | 343, 344 |
+| 32, glibc's default | 1101 | not measured | not measured |
+
+The speed of the writes does not depend on it. Giving free memory back once a second instead (`malloc_trim`) stops the server for 15 to 50 ms each time, and helps less.
 
 With 1 GB of memory imports get 102 MB for DuckDB; a file that needs more is answered with 413.
 
@@ -257,7 +288,7 @@ holds binary values, and a spelling of a measurement that the storage cannot tak
 - A fractional time beyond the range of 64-bit microseconds is stored as the nearest end of it.
 - TLE: a measurement whose name the storage cannot take beside a stored one is refused with 400 and the reason alone.
 - A batch that the log refuses gets no `X-Arc-Ingest-Refused`. An import that is refused at its start has it, for the same reasons as other writes: `buffer_full`, `wal_disk`, `storage_disk`.
-- Parquet: these are refused before a row is written: a value larger than 32 MB (400); up to 2,048 rows in a row that hold more than 128 MB, or than an import may use if that is less, but at least 32 MB (413), where a number counts 8 bytes and a UUID 36; a footer over 32 MB, or more than 200,000 column chunks (413); a page, a dictionary or a number of columns that needs more memory than an import may use (413; 503 with `Retry-After: 5` while another import runs); more than an hour for one reading (413).
+- Parquet: these are refused before a row is written: a value larger than 32 MB (400); up to 2,048 rows in a row that hold more than 128 MB, or than an import may use if that is less, but at least 32 MB (413), where a number counts 8 bytes and a UUID 36; a footer over 32 MB, or more than 200,000 column chunks (413); a page, a dictionary or a number of columns that needs more memory than an import may use (413, only when it is so alone with all of the memory); more than an hour for one reading (413).
 - Parquet: unsigned integers above 2^63-1 (400), and timestamps that microseconds can't hold (422, or 400 for nanoseconds with a zone), are refused, and so is text that is not valid UTF-8 (422).
 - Parquet: large text, text with a dictionary and durations are accepted. Nested types are named without what they hold: `list`, `map`, `struct`.
 - **Decimals**: `ingest.decimal_columns` counts for every format, and so does a column that is stored as DECIMAL without a setting. Every value is checked before the first row is written.

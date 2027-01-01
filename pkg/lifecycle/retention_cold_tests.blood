@@ -1,0 +1,235 @@
+namespace lifecycle
+
+/// What the lists of cold storage say. A file is `old-5` or `new-2` as in the hot store, and `undated` has no time.
+struct FarLists {
+    keys: Vec<str>
+    /// Tables whose list cannot be used, or `all`.
+    broken: Vec<str>
+    /// Tables whose list cannot be written.
+    stuck: Vec<str>
+    /// Each write of a list, and how many files it took out.
+    log: Vec<str>
+    /// Added when the list is read for the second time, as by a move that ends just then.
+    later: Vec<str>
+    reads: u64
+}
+
+layer ColdFiles.Kept(state: std.sync.Shared<std.sync.Mutex<FarLists>>): ColdFiles {
+    fn has(database: str) -> bool fails { ColdUnknown } { state.with_mutex { s => s.keys.any({ k => k.starts_with("$database/") }) } }
+    fn names(database: str) -> Vec<str> fails { ColdUnknown } {
+        state.with_mutex { s =>
+            if s.broken.contains("all") { fail ColdUnknown { why: "nobody has read the lists yet" } }
+            let out: Vec<str> = []
+            for k in s.keys {
+                let name = table_in(k)
+                if k.starts_with("$database/") && !out.contains(name) { out.push(name) }
+            }
+            out
+        }
+    }
+    fn table(name: str) -> ColdTable fails { ColdUnknown } {
+        state.with_mutex { mut s =>
+            if s.broken.contains(name) { fail ColdUnknown { why: "the list of $name cannot be used" } }
+            s.reads += 1
+            if s.reads == 2 { for k in s.later { s.keys.push(k.clone()) } }
+            let out = no_cold_files(name)
+            for k in s.keys {
+                if table_in(k) != name { continue }
+                out.keys.push(k.clone())
+                let age: Option<FileAge> = provide { FileAges.Named } { match try FileAges.of(k) { .Ok(a) => .Some(a), .Err(_) => .None } }
+                out.rows.push(if age is .Some(a) { .Some(a.rows) } else { .None })
+                out.ages.push(age)
+            }
+            out
+        }
+    }
+    fn remove(_hold: compaction.Hold, table: str, keys: Vec<str>) -> ColdRemoved {
+        state.with_mutex { mut s =>
+            s.log.push("$table ${keys.len()}")
+            if s.stuck.contains(table) { return ColdRemoved.Left { why: "no space on /secret" } }
+            s.keys = [k.clone() for k in s.keys if !keys.contains(k)]
+            ColdRemoved.Done
+        }
+    }
+}
+
+/// `d/a` of `d/a/2023/...`, and `d/a/b` of `d/a/b/2023/...`.
+fn table_in(key: str) -> str {
+    let at = key.find("/20") ?? key.len()
+    key[0..at].clone()
+}
+
+fn far_lists(keys: [str]) -> FarLists { FarLists { keys: keys.to_vec(), broken: [], stuck: [], log: [], later: [], reads: 0 } }
+
+const FAR: [str; 7] = ["d/a/2023/01/01/00/old-5.parquet", "d/a/2023/01/01/01/old-6.parquet", "d/a/2023/02/01/00/old-7.parquet", "d/a/2023/03/01/00/new-9.parquet",
+    "d/far/2023/01/01/00/old-20.parquet", "d/a/in/2023/01/01/00/old-40.parquet", "d2/a/2023/01/01/00/old-1000.parquet"]
+
+/// The number in each name.
+fn rows_in(keys: [str]) -> i64 {
+    let n = 0i64
+    for k in keys { if provide { FileAges.Named } { try FileAges.of(k) } is .Ok(a) { n += a.rows } }
+    n
+}
+
+/// The answer without the times, what the last run recorded, and what the lists have then.
+fn ask_cold(state: std.sync.Shared<std.sync.Mutex<FarLists>>, id: str, body: str) -> str
+    needs { sql.Db, Store, FileAges, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock } {
+    let text = provide { ColdFiles.Kept(state) } { execute(id, body) }
+    text.replace("\"execution_time_ms\":0,", "").replace(",\"cutoff_date\":\"2026-12-01T07:00:06Z\"", "")
+}
+
+test "old files in cold storage go with their list, also of a table that is only there" {
+    let state = std.sync.Shared.new_mutex<FarLists>(far_lists(FAR))
+    defer state.release_mutex()
+    provide { std.sys.MemFs, std.sys.Random.Live, RunClock, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, compaction.FileLocks.Live(""), compaction.OpenJobs.None, compaction.Readers.None } {
+        migrate_retention()?
+        policy(1, "d", .None, 30)?
+        policy(2, "d", .Some("far"), 30)?
+        put(["d/b/2023/01/01/00/old-3.parquet", "d/a/2023/01/01/05/old-1.parquet"])?
+        // A dry run changes nothing and says the same numbers.
+        let body = r#""deleted_count":82,"files_deleted":7,"cold_files_deleted":5,"cold_rows_deleted":78"#
+        assert ask_cold(state, "1", r#"{"dry_run":true}"#) == "200 {\"policy_id\":1,\"policy_name\":\"p1\",$body,\"dry_run\":true,\"affected_measurements\":[\"a\",\"b\",\"far\"]}"
+        assert state.with_mutex({ s => s.keys.len() }) == 7 && all_keys()?.len() == 2
+        assert ask_cold(state, "1", CONFIRM) == "200 {\"policy_id\":1,\"policy_name\":\"p1\",$body,\"dry_run\":false,\"affected_measurements\":[\"a\",\"b\",\"far\"]}"
+        // One write for each table. What is too new stays, and so does the other database.
+        assert state.with_mutex({ s => s.log.clone() }) == ["d/a 3", "d/a/in 1", "d/far 1"]
+        assert state.with_mutex({ s => s.keys.clone() }) == ["d/a/2023/03/01/00/new-9.parquet", "d2/a/2023/01/01/00/old-1000.parquet"]
+        assert all_keys()?.is_empty() && runs()? == "completed|82|2026-12-01T07:00:06Z|"
+        // Nothing is left: no lock, no write.
+        assert ask_cold(state, "1", CONFIRM).contains("\"deleted_count\":0,\"files_deleted\":0,\"dry_run\"") && state.with_mutex({ s => s.log.len() }) == 3
+        // A policy for one measurement touches no other.
+        state.with_mutex { mut s => s.keys = FAR.to_vec() }
+        assert ask_cold(state, "2", CONFIRM).contains("\"cold_files_deleted\":1,\"cold_rows_deleted\":20,") && state.with_mutex({ s => s.keys.len() }) == 6
+    }
+}
+
+test "files in cold storage that retention has to leave are counted, and the others go" {
+    let state = std.sync.Shared.new_mutex<FarLists>(far_lists(FAR))
+    defer state.release_mutex()
+    provide { std.sys.MemFs, std.sys.Random.Live, RunClock, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, compaction.FileLocks.Live(""), compaction.OpenJobs.None, compaction.Readers.None } {
+        migrate_retention()?
+        policy(1, "d", .None, 30)?
+        let many = "2 cold file(s) could not be checked, read or deleted; see the log"
+        // One has no time in the list, and one list cannot be written.
+        state.with_mutex { mut s => s.keys.push("d/a/2023/01/01/00/undated.parquet"); s.stuck = ["d/far"] }
+        let answer = ask_cold(state, "1", CONFIRM)
+        assert answer.contains("\"deleted_count\":58,\"files_deleted\":4,\"cold_files_deleted\":4,\"cold_rows_deleted\":58,\"cold_files_skipped\":2,\"cold_skipped_reason\":\"$many\"") && !answer.contains("secret")
+        assert runs()? == "completed_with_errors|58|2026-12-01T07:00:06Z|$many"
+        // Both kinds of reasons, and the first of two lists that cannot be used.
+        state.with_mutex { mut s => s.keys = FAR.to_vec(); s.broken = ["d/a", "d/a/in"] }
+        assert ask_cold(state, "1", CONFIRM).contains("\"cold_files_skipped\":1,\"cold_skipped_reason\":\"cold tier not processed: the list of d/a cannot be used; 1 cold file(s) could not")
+        // A list cannot be used. Here the hot files go; in the server `OpenJobs` keeps those of such a table.
+        for (broken, reason, hot) in [("d/a", "cold tier not processed: the list of d/a cannot be used", "d/a/2023/01/01/05/old-1.parquet"), ("all", "cold tier not processed: nobody has read the lists yet", "d/a/2023/01/01/05/old-1.parquet")] {
+            put([hot.clone()])?
+            state.with_mutex { mut s => s.keys = FAR.to_vec(); s.stuck = []; s.broken = [broken.clone()] }
+            let answer = ask_cold(state, "1", CONFIRM)
+            assert answer.contains("\"cold_skipped_reason\":\"$reason\"") && !answer.contains("\"skipped_reason\"")
+            assert all_keys()?.is_empty() && state.with_mutex({ s => s.keys.len() }) == (if broken == "all" { 7 } else { 5 })
+        }
+    }
+}
+
+test "a day that is in use keeps only its own files in cold storage" {
+    let state = std.sync.Shared.new_mutex<FarLists>(far_lists(FAR))
+    defer state.release_mutex()
+    provide { std.sys.MemFs, std.sys.Random.Live, RunClock, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, compaction.FileLocks.Live(""), compaction.OpenJobs.None, compaction.Readers.None } {
+        migrate_retention()?
+        policy(1, "d", .Some("a"), 30)?
+        let busy = compaction.FileLocks.hold("d/a/2023/01/01/", NO_WAIT)?
+        let answer = ask_cold(state, "1", CONFIRM)
+        compaction.FileLocks.release(move busy)
+        assert answer.contains("\"cold_files_deleted\":2,\"cold_rows_deleted\":47") && answer.contains("left for the next run, because their files are in use: a")
+        assert state.with_mutex({ s => s.log.clone() }) == ["d/a 1", "d/a/in 1"]
+        // What was moved there since the first look is seen under the lock.
+        state.with_mutex { mut s => s.reads = 0; s.later = ["d/a/2023/01/01/09/old-100.parquet"] }
+        assert ask_cold(state, "1", CONFIRM).contains("\"cold_files_deleted\":3,\"cold_rows_deleted\":111")
+    }
+}
+
+test "a run that is stopped before the files in cold storage leaves them" {
+    let state = std.sync.Shared.new_mutex<FarLists>(far_lists(FAR))
+    defer state.release_mutex()
+    let asked = std.sync.Shared.new_atomic<i64>(0)
+    defer asked.release_atomic()
+    provide { std.sys.MemFs, std.sys.Random.Live, RunClock, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, ColdFiles.Kept(state), compaction.FileLocks.Live(""), compaction.OpenJobs.None, compaction.Readers.None } {
+        migrate_retention()?
+        policy(1, "d", .None, 30)?
+        let steps = 0i64
+        loop {
+            steps += 1
+            state.with_mutex { mut s => s.keys = FAR.to_vec(); s.log = [] }
+            asked.with { a => a.store(0, .SeqCst) }
+            let r = try run_retention(1, false, NO_WAIT, NO_WAIT, || asked.with({ a => a.fetch_add(1, .SeqCst) }) >= steps)
+            let left = state.with_mutex { s => s.keys.len() }
+            match r {
+                .Ok(r) => { assert r.files == 5 && left == 2; break }
+                .Err(e) => {
+                    assert e.interrupted
+                    // The record has the rows that are gone, and no others.
+                    let rows = state.with_mutex { s => rows_in(FAR) - rows_in(s.keys) }
+                    assert runs()?.ends_with("interrupted|$rows|2026-12-01T07:00:06Z|${interrupted().text}")
+                }
+            }
+            assert steps < 100
+        }
+        assert steps > 3
+    }
+}
+
+/// One file is the hot copy of a file in cold storage.
+layer OneCopy: compaction.OpenJobs needs { compaction.OpenJobs } {
+    fn hidden(_prefix: str) -> Vec<str> fails { compaction.Busy } { ["d/a/2023/01/01/00/old-5.parquet"] }
+    ..
+}
+
+layer Undecided: compaction.OpenJobs needs { compaction.OpenJobs } {
+    fn hidden(prefix: str) -> Vec<str> fails { compaction.Busy } { fail compaction.Busy { prefix: prefix.clone(), reason: "the list cannot be used" } }
+    ..
+}
+
+test "the hot copy of a file in cold storage is counted once, also by a dry run" {
+    let state = std.sync.Shared.new_mutex<FarLists>(far_lists(["d/a/2023/01/01/00/old-5.parquet"]))
+    defer state.release_mutex()
+    provide { std.sys.MemFs, std.sys.Random.Live, RunClock, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, compaction.FileLocks.Live(""), compaction.OpenJobs.None, OneCopy, compaction.Readers.None } {
+        migrate_retention()?
+        policy(1, "d", .None, 30)?
+        put(["d/a/2023/01/01/00/old-5.parquet", "d/a/2023/01/01/00/old-2.parquet"])?
+        // While nobody can tell which files count, both leave the day and say so.
+        provide { Undecided } {
+            for body in [r#"{"dry_run":true}"#, CONFIRM] {
+                let answer = ask_cold(state, "1", body)
+                assert answer.contains("\"deleted_count\":5,") && answer.contains("in use: a (the list cannot be used)")
+                state.with_mutex { mut s => s.keys = ["d/a/2023/01/01/00/old-5.parquet"] }
+            }
+            assert all_keys()?.len() == 2
+        }
+        for body in [r#"{"dry_run":true}"#, CONFIRM] { assert ask_cold(state, "1", body).contains("\"deleted_count\":7,\"files_deleted\":2,\"cold_files_deleted\":1,\"cold_rows_deleted\":5") }
+        assert all_keys()? == ["d/a/2023/01/01/00/old-5.parquet"]
+    }
+}
+
+test "a file in cold storage whose newest row is at the cutoff stays" {
+    let state = std.sync.Shared.new_mutex<FarLists>(far_lists(["d/a/2026/12/01/07/edge-1.parquet"]))
+    defer state.release_mutex()
+    provide { std.sys.MemFs, std.sys.Random.Live, RunClock, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, compaction.FileLocks.Live(""), compaction.OpenJobs.None, compaction.Readers.None } {
+        migrate_retention()?
+        policy(1, "d", .None, 30)?
+        policy(2, "d", .None, 29)?
+        assert ask_cold(state, "1", CONFIRM).contains("\"deleted_count\":0,")
+        assert ask_cold(state, "2", CONFIRM).contains("\"cold_files_deleted\":1,")
+    }
+}
+
+test "a stop between two days in use ends the run there" {
+    let state = std.sync.Shared.new_mutex<FarLists>(far_lists(["d/a/2023/01/01/00/old-5.parquet", "d/a/2023/01/02/00/old-6.parquet", "d/a/2023/01/03/00/old-7.parquet"]))
+    defer state.release_mutex()
+    provide { std.sys.MemFs, std.sys.Random.Live, RunClock, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, ColdFiles.Kept(state), compaction.FileLocks.Live(""), compaction.OpenJobs.None, compaction.Readers.None } {
+        migrate_retention()?
+        policy(1, "d", .None, 30)?
+        // The whole table cannot be had, so the days go one by one.
+        let busy = compaction.FileLocks.hold("d/a/2026/12/31/", NO_WAIT)?
+        let r = try run_retention(1, false, NO_WAIT, NO_WAIT, || state.with_mutex({ s => !s.log.is_empty() }))
+        compaction.FileLocks.release(move busy)
+        assert r is .Err(e) && e.interrupted && state.with_mutex({ s => s.keys.len() }) == 2 && runs()?.starts_with("interrupted|5|")
+    }
+}

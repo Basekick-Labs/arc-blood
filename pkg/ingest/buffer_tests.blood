@@ -69,6 +69,7 @@ layer Schemas.Off: Schemas {
 
 layer FlushEvents.Record: FlushEvents needs { Spy } {
     fn stored(f: StoredFile) { Spy.see("${f.database}/${f.measurement} rows ${f.rows} sure ${f.sure}") }
+    fn sealed(_why: Closed) {}
     fn lost(r: LostRows) { Spy.lose("${r.database}/${r.measurement} lost ${r.rows}, stored ${r.rows_stored} in ${r.files_stored}: ${r.error}") }
 }
 
@@ -272,6 +273,91 @@ test "a full buffer that found no room in the queue is stored as soon as a worke
         provide { Buffer.Live(o) } { play(1000, ops) }
     }
     assert r[3] == "1 stored 0 lost 0 buffered 5 queued 1 pending 2 deferred 1" && r[4] == "31 files: a b c"
+}
+
+test "full buffers take more rows while every worker is busy, so the files get larger" {
+    let o = BufferOptions { max_buffer_size: 5, flush_workers: 2, flush_queue_size: 50, max_buffer_age_ms: 3_600_000 }
+    let ops: Vec<Op> = [.Write("a", 5, "v"), .Nap(1), .Write("b", 5, "v"), .Write("c", 5, "v"), .Write("c", 5, "v"), .Write("c", 5, "v"), .Stats, .Nap(50), .Files, .Stats]
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } {
+        provide { Buffer.Live(o) } { play(1000, ops) }
+    }
+    // One worker stores full buffers, the other is for old ones. `c` is one file, and no buffer found the queue full.
+    assert r[5] == "1 stored 0 lost 0 buffered 15 queued 1 pending 2 deferred 0" && r[6] == "51 files: a b c" && r[7] == "51 stored 25 lost 0 buffered 0 queued 0 pending 0 deferred 0"
+}
+
+test "what the store still has to take slows writes down, and nothing else does" {
+    // `a` is being stored, `b` is in the queue and `c` waits outside of it, with twice as many rows: 80, 80 and 160 bytes. `half` only waits for more rows.
+    for (limit, want) in [(321u64, "true 1"), (320, "false 1, true 10"), (241, "false 1, true 10"), (240, "false 1, true 20"), (161, "false 1, true 20"), (160, "false 1, true 30"), (81, "false 1, true 30"), (0, "true 1")] {
+        let o = BufferOptions { max_buffer_size: 5, flush_workers: 2, max_buffer_age_ms: 3_600_000, pace_bytes: limit }
+        let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(o) } { beside(1000) { t0 =>
+            let _ = write_line("a", rows_of(5, "v", 1), t0)
+            nap(1)
+            // One that is being stored is less than these limits.
+            let out = if Buffer.await_pace(["db"], 0)[0] { "" } else { "too early " }
+            for (m, n) in [("half", 4u64), ("b", 5), ("c", 5), ("c", 5)] { let _ = write_line(m, rows_of(n, "v", 1), t0) }
+            out = "$out${Buffer.await_pace(["db"], 0)[0]} ${tenths(t0)}"
+            if out.starts_with("false") { out = "$out, ${Buffer.await_pace(["db"], std.sync.wait_clock_ns() + 100 * TENTH)[0]} ${tenths(t0)}" }
+            // Nothing stays in the sum, whatever way the rows went.
+            let _ = try Buffer.flush_all(.All, 60_000_000_000)
+            if limit > 0 && !Buffer.await_pace(["db"], 0)[0] { "$out, and still" } else { out }
+        } } }
+        assert ("$limit", r.clone()) == ("$limit", want.clone())
+    }
+}
+
+test "a store that hangs for one database slows down only writes to that one" {
+    let o = BufferOptions { max_buffer_size: 5, flush_workers: 2, max_buffer_age_ms: 3_600_000, pace_bytes: 240 }
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(o) } { beside(1000) { t0 =>
+        for (m, n) in [("a", 5u64), ("b", 5), ("c", 10)] { let _ = write_line(m, rows_of(n, "v", 1), t0) }
+        // 320 bytes wait, all of `db`. Another one has none, or less than half of its share, or more than that.
+        let out = "${Buffer.await_pace(["db", "other"], 0)}"
+        let _ = try Buffer.write("other", "m", rows_of(5, "v", 1))
+        out.push(" ${Buffer.await_pace(["db", "other"], 0)}")
+        // Waiting ends for the one that is free.
+        out.push(" ${Buffer.await_pace(["other", "other"], std.sync.wait_clock_ns() + 100 * TENTH)} ${tenths(t0)}")
+        out
+    } } }
+    assert r == "[false, true] [false, false] [true, true] 30"
+}
+
+test "databases with nothing to store do not count for the share of the others" {
+    let o = BufferOptions { max_buffer_size: 5, flush_workers: 2, max_buffer_age_ms: 3_600_000, pace_bytes: 400 }
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(o) } { beside(1000) { t0 =>
+        for d in ["x", "y", "z"] { let _ = try Buffer.write(d, "m", rows_of(5, "v", 1)) }
+        let _ = try Buffer.flush_all(.All, 60_000_000_000)
+        for (m, n) in [("a", 5u64), ("b", 5), ("c", 10)] { let _ = write_line(m, rows_of(n, "v", 1), t0) }
+        let _ = try Buffer.write("other", "m", rows_of(5, "v", 1))
+        // 400 bytes, a fifth of them of `other`: less than half of its share as one of two.
+        "${Buffer.await_pace(["db", "other", "x"], 0)}"
+    } } }
+    assert r == "[false, true, true]"
+}
+
+test "a full buffer that takes more rows has an end" {
+    let o = BufferOptions { max_buffer_size: 5, flush_workers: 2, max_buffer_age_ms: 3_600_000 }
+    let ops: Vec<Op> = [.Write("a", 5, "v"), .Nap(1), .Write("b", 5, "v")]
+    for _ in 0..9 { ops.push(.Write("c", 5, "v")) }
+    ops.push(.Stats)
+    ops.push(.Nap(50))
+    ops.push(.Files)
+    ops.push(.Stats)
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(o) } { play(1000, ops) } }
+    // With eight times the rows `c` is in the queue, behind `b`, and its next rows begin another buffer.
+    assert r[11] == "1 stored 0 lost 0 buffered 5 queued 2 pending 3 deferred 0" && r[12] == "51 files: a b c c" && r[13] == "51 stored 55 lost 0 buffered 0 queued 0 pending 0 deferred 0"
+}
+
+test "writes that change the columns do not keep full buffers of others out of the queue" {
+    let o = BufferOptions { max_buffer_size: 5, flush_workers: 2, max_buffer_age_ms: 3_600_000 }
+    let ops: Vec<Op> = [.Write("a", 5, "v"), .Nap(1), .Write("m", 1, "v"), .Write("m", 1, "w"), .Write("m", 1, "v"), .Write("m", 1, "w"), .Write("c", 5, "v"), .Stats]
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(o) } { play(1000, ops) } }
+    assert r[6] == "1 stored 0 lost 0 buffered 1 queued 4 pending 5 deferred 0"
+}
+
+test "a flush and a stop take along what waits outside of the queue" {
+    let o = BufferOptions { max_buffer_size: 5, flush_workers: 2, max_buffer_age_ms: 3_600_000, pace_bytes: 1 }
+    let ops: Vec<Op> = [.Write("a", 5, "v"), .Nap(1), .Write("b", 5, "v"), .Write("c", 5, "v"), .Write("d", 5, "v"), .Flush(.Measurement("db", "c")), .Stats, .Close(100), .Files]
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(o) } { play(1000, ops) } }
+    assert r[4] == "30 flush: ok" && r[5] == "30 stored 15 lost 0 buffered 0 queued 0 pending 1 deferred 2" && r[7] == "40 files: a b c d"
 }
 
 test "flush waits for what was written before it, also when a worker already has it" {
