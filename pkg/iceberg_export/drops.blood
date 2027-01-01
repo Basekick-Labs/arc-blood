@@ -45,7 +45,8 @@ priv struct Case {
     why: str = ""
 }
 
-priv struct Open { last: u64 = 0, cases: std.BTreeMap<u64, Case> }
+/// `at_work`: the case that `work` has now, 0 for none.
+priv struct Open { last: u64 = 0, cases: std.BTreeMap<u64, Case>, at_work: u64 = 0 }
 
 priv fn new_open() -> std.sync.Shared<std.sync.Mutex<Open>> { std.sync.Shared.new_mutex(Open { cases: std.BTreeMap.new() }) }
 
@@ -84,7 +85,15 @@ pub layer Drops.Live(s: Tables): Drops needs { Queue, sql.Db, storage.Storage, s
             return
         }
         c.over = true
-        all.with_mutex { mut o => o.cases.insert(ticket, c) }
+        // This drop is for all that an earlier one of the same tables has left. One that is worked on ends by itself: when it began
+        // again after this one, the record is its own, and this one has nothing left to do.
+        let replaced = all.with_mutex { mut o =>
+            let old = [n for (n, e) in o.cases.entries_cloned() if e.over && n != o.at_work && e.space.space == c.space.space]
+            for n in old { let _ = o.cases.remove(n) }
+            o.cases.insert(ticket, c.clone())
+            old.len()
+        }
+        for _ in 0u64..replaced { Queue.unblock(c.database) }
     }
 
     fn take_up() fails { sql.Error } {
@@ -102,22 +111,23 @@ pub layer Drops.Live(s: Tables): Drops needs { Queue, sql.Db, storage.Storage, s
 
     fn work() -> bool {
         let now = std.sys.Clock.now()
-        let due: Option<(u64, Case)> = all.with_mutex { o =>
+        let due: Option<(u64, Case)> = all.with_mutex { mut o =>
             let found: Option<(u64, Case)> = .None
-            for (n, c) in o.cases.entries_cloned() { if c.over && c.next_at <= now { found = .Some((n, c.clone())); break } }
+            for (n, c) in o.cases.entries_cloned() { if c.over && c.next_at <= now { found = .Some((n, c.clone())); o.at_work = n; break } }
             found
         }
         let .Some((ticket, c)) = due else { return false }
         let gone = finish_case(s, mut c)
         if gone {
             // What the delete left gets a new table, and a name without files is forgotten.
-            for m in tables_of(c) { Queue.changed("${c.database}/$m/", true) }
+            for m in tables_of(s, c) { Queue.changed("${c.database}/$m/", true) }
             Queue.unblock(c.database)
         } else {
             c.tries += 1
             c.next_at = std.sys.Clock.now().saturating_add(std.num.min(250u64 << std.num.min(c.tries, 20), LONGEST_PAUSE_MS) * 1_000_000)
         }
         all.with_mutex { mut o =>
+            o.at_work = 0
             if gone { let _ = o.cases.remove(ticket) } else { o.cases.insert(ticket, c) }
         }
         true
@@ -142,8 +152,7 @@ priv fn root_of_hot() -> str needs { storage.Storage } {
 /// Where the tables of a database are.
 fn Tables.space_of(s: Tables, database: str) -> iceberg.Space needs { storage.Storage } {
     let space = "${s.space_prefix}_$database"
-    let dir = if s.warehouse.is_empty() { "$space.db" } else { "${s.warehouse}/$space.db" }
-    iceberg.Space { space, store: .Hot, root: root_of_hot(), dir }
+    iceberg.Space { store: .Hot, root: root_of_hot(), dir: s.dir_of(space), space }
 }
 
 /// Writes the drop down and takes the tables from the readers. True when one can still be found.
@@ -180,11 +189,11 @@ priv fn finish_case(s: Tables, mut c: Case) -> bool needs { Queue, sql.Db, stora
 }
 
 /// The measurements that are left, and those that the queue knows.
-priv fn tables_of(c: Case) -> Vec<str> needs { Queue, storage.Storage } {
+priv fn tables_of(s: Tables, c: Case) -> Vec<str> needs { Queue, storage.Storage } {
     let out: Vec<str> = []
     if c.database.is_empty() { return out }
     let level = storage.Storage.list_level(.Hot, "${c.database}/") ?? storage.Level { dirs: [], files: [] }
-    for d in level.dirs { out.push(d.clone()) }
+    for d in level.dirs { if !s.is_ours("${c.database}/$d") { out.push(d.clone()) } }
     let start = "${c.database}/"
     for t in Queue.states() {
         if !t.table.starts_with(start) { continue }
