@@ -6,7 +6,7 @@ import s3
 
 def no_answer(text):
     """Whether DuckDB says that the store's answer did not come or was cut off: an end, a reset, or too few bytes. A missing or damaged file says something else."""
-    return any(x in text for x in ('Server returned nothing', 'Failure when receiving data from the peer', 'Short read for HTTP GET'))
+    return any(x in text for x in ('Server returned nothing', 'Failure when receiving data from the peer', 'Short read for HTTP GET', 'Transferred a partial file'))
 
 
 class Proxy:
