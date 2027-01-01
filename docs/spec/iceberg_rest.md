@@ -2,7 +2,7 @@
 
 Reference: Go Arc `047188b2`, `internal/api/iceberg_catalog.go` and `internal/iceberg/published.go`. **[O]** = observed by running it. **[diff]** = differs on purpose. Clients such as PyIceberg, Spark, Trino and DuckDB find the exported tables over HTTP. They read the files themselves, with their own access to the storage. The catalog never writes.
 
-**State:** the unit and its tests are here. `app/` does not use it yet: `iceberg.rest_catalog_enabled = true` stops the start until the export (`iceberg.md`) is in the server. Tests with PyIceberg and DuckDB as clients come with that.
+**State:** the unit and its tests are here. `app/` does not use it yet: `iceberg.rest_catalog_enabled = true` stops the start until the export (`iceberg.md`) is in the server. `tests/catalog_probe` serves these routes alone, and its `check.py` reads tables of the real export through them, with PyIceberg and DuckDB.
 
 Scope: a local disk. No cluster, no edge sync, and no `iceberg.load_export_min_interval`.
 
