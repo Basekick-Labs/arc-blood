@@ -43,6 +43,7 @@ Smaller ones. Nobody is at them:
 - `query.empty_range_anchor_scan`, experimental in Go Arc. The start says so when it is set.
 - Deleting single rows from a file in cold storage: neither Go Arc nor this port can; the file has to match whole.
 - A data directory whose files Go Arc has moved to cold storage cannot be opened: the start refuses and says so. The other direction works.
+- Once `arc.db` can be restored (number 1 above): `merge` and `replace` have one more check, for the windows of continuous queries ([spec](spec/backup.md), section 6). `append` does without it.
 - Backups do not contain the lists of files in cold storage yet, so after a total loss a backup cannot be restored on a server that has moved files.
 - A proxy variable such as `https_proxy` stops the start with data on S3, and MQTT does not use `all_proxy`.
 - `database.max_connections` is at most 64. The start says so.
