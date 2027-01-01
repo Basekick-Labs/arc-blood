@@ -1,0 +1,68 @@
+/// What DuckDB holds in memory, for who looks for the reason of a server that grows.
+namespace monitor
+
+/// The fields of each answer are in the order of Go Arc's.
+@derive(std.Json, Eq)
+pub struct HeldByTag {
+    pub tag: str
+    pub memory_bytes: i64
+    /// In files of `database.temp_directory`.
+    pub temp_bytes: i64
+}
+
+@derive(std.Json)
+pub struct HeldMemory {
+    pub by_tag: Vec<HeldByTag>
+    /// Whether DuckDB keeps what it reads from a store. When not, its tag stays at 0.
+    pub external_file_cache: bool
+    pub timestamp: str
+    pub total_bytes: i64
+}
+
+/// Asks the DuckDB instance of the queries. Compaction, imports and row deletes have others for a time, which are not in it.
+pub service DuckDbMemory {
+    fn held(stop: server.Cancel) -> HeldMemory fails { duckdb.Error };
+}
+
+/// As long as Go Arc waits.
+const HELD_LIMIT: std.time.Duration = std.time.seconds(30)
+
+pub layer DuckDbMemory.Of(db: duckdb.Db): DuckDbMemory needs { duckdb.Native, std.sys.Poll, std.sys.Clock } {
+    fn held(stop: server.Cancel) -> HeldMemory fails { duckdb.Error } {
+        // Not one of the pool's: this has to answer when queries have them all.
+        let conn = duckdb.connect(db)?
+        defer duckdb.release(move conn)
+        let rows = duckdb.query_until(conn, "SELECT tag, memory_usage_bytes::BIGINT, temporary_storage_bytes::BIGINT, current_setting('enable_external_file_cache')::BIGINT FROM duckdb_memory()",
+            .For(HELD_LIMIT), || -> bool { stop.reason() is .Some(_) || stop.server_stopping() })?
+        defer duckdb.free(move rows)
+        let out = HeldMemory { by_tag: [], external_file_cache: false, timestamp: gocompat.rfc3339_nano(std.sys.Clock.wall().ns), total_bytes: 0 }
+        loop {
+            let .Some(chunk) = duckdb.next(rows)? else { return out }
+            let .Text { offsets, bytes } = chunk.columns[0].data else { fail duckdb.Error.of("no answer") }
+            let .Ints(memory) = chunk.columns[1].data else { fail duckdb.Error.of("no answer") }
+            let .Ints(temp) = chunk.columns[2].data else { fail duckdb.Error.of("no answer") }
+            let .Ints(cache) = chunk.columns[3].data else { fail duckdb.Error.of("no answer") }
+            for r: u64 in 0..chunk.rows {
+                out.by_tag.push(HeldByTag { tag: std.text.from_utf8_lossy(bytes.view_of()[offsets[r]..offsets[r + 1]]), memory_bytes: memory[r], temp_bytes: temp[r] })
+                out.total_bytes = out.total_bytes.saturating_add(memory[r])
+                out.external_file_cache = cache[r] != 0
+            }
+        }
+    }
+}
+
+priv fn held_memory(req: server.Request) -> server.Response needs { DuckDbMemory, std.Log } {
+    let cancel = req.cancel.share()
+    defer cancel.release()
+    match try DuckDbMemory.held(cancel) {
+        .Ok(m) => server.Response.json(200, gocompat.encode(m))
+        .Err(e) => {
+            if e.kind is .Timeout | .Cancelled | .Interrupt {
+                std.Log.warn("duckdb_memory query ended before its answer", [.Str("error", e.message)])
+                return server.Response.json(504, r#"{"error":"Context cancelled before DuckDB memory query"}"#)
+            }
+            std.Log.error("duckdb_memory query failed", [.Str("error", e.message)])
+            server.Response.json(500, r#"{"error":"Failed to query DuckDB memory"}"#)
+        }
+    }
+}

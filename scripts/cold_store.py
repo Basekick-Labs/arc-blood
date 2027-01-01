@@ -5,14 +5,15 @@
 
 SeaweedFS (scripts/fetch-seaweedfs.sh) is the store, behind a proxy that can refuse, or accept and stay silent. No files
 are moved by the server yet, so this script moves them as docs/spec/tiering.md says. Every row has to be there once, also
-without a license and with tiering off. Without the store local data stays available, and a table with cold files is
-refused and never answered in part. No key, bucket or address may show up in an answer, and no key in the log.
+without a license and with tiering off. Without the store local data stays available, and a query that
+needs something from it is refused and never answered in part. No key, bucket or address may show up in an answer, and no key in the log.
 """
 import hashlib, atexit, http.client, http.server, json, os, shutil, signal, socket, ssl, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'conformance'))
 import s3
 
 BIN = os.path.abspath(sys.argv[1])
+CLI = os.environ.get('DUCKDB') or os.path.join(os.path.dirname(BIN), 'duckdb-cli')
 BUCKET, PREFIX = 'coldcanary', 'arc/x'
 KEY, SECRET, TOKEN = 'KEYCANARY', 'SECRETCANARY', 'TOKENCANARY'
 
@@ -154,14 +155,44 @@ for what, env in [('no license', {**cold, **fixed, **tiering}), ('tiering off', 
                   ('keys from a service', {**cold, 'AWS_CONTAINER_CREDENTIALS_FULL_URI': 'http://127.0.0.1:%d/keys' % service.server_port})]:
     before = len(said()); start(env); whole(); until('the look', lambda: 'Cold storage answers' in said()[before:]); stop(); print('ok:', what)
 
-# The store goes away, and comes back.
-start({**cold, **fixed})
+# The store goes away, and comes back. Without the file cache each query needs it.
+uncached = {'ARC_DATABASE_EXTERNAL_FILE_CACHE': 'false'}
+start({**cold, **fixed, **uncached})
 proxy.mode = 'refuse'; without(); proxy.mode = 'silent'
 without(40, tables=('both',))
 proxy.mode = 'pass'; until('the cold rows', lambda: query(count('far'))[0] == 200); whole()
 # The end of the server does not wait for a store that hangs, nor for a query that does.
-proxy.mode = 'silent'; threading.Thread(target=lambda: rows_or_end(count('far')), daemon=True).start()
-time.sleep(1); stop(45); print('ok: the store goes away and comes back')
+proxy.mode = 'silent'; held = len(proxy.held); threading.Thread(target=lambda: rows_or_end(count('far')), daemon=True).start()
+time.sleep(1); assert len(proxy.held) > held, 'the query does not hang'; stop(45); print('ok: the store goes away and comes back')
+
+# DuckDB asks once for size and ETag of an object, and not in each query, also in one that reads files on the disk too.
+def asked(what):
+    """The methods of the requests for data files during this."""
+    before = len(proxy.paths); what(); return sorted({p.split(' ')[0] for p in proxy.paths[before:] if '.parquet' in p})
+proxy.mode = 'pass'
+def far_object(n): return '/%s/%s/k/far/%s-abcd1234.parquet' % (BUCKET, PREFIX, far_keys[n][:-len('.parquet')])
+far_keys = [e['key'] for e in json.load(open(data + '/_arc_tiering/files/k/far.json'))['files']]; was = [store.call('GET', far_object(n))[1] for n in (0, 1)]
+for cache in ('true', 'false'):
+    start({**cold, **fixed, 'ARC_DATABASE_EXTERNAL_FILE_CACHE': cache}); first, again = asked(whole), asked(whole)
+    assert 'HEAD' in first and again == ([] if cache == 'true' else ['GET']), (cache, first, again)
+    # What somebody does by hand to an object goes unnoticed while DuckDB has the parts in memory. Without that it is an error, and then right.
+    assert store.call('PUT', far_object(0), was[1])[0] == 200
+    if cache == 'true': whole()
+    else: without(tables=('far',)); assert rows(count('far')) == [[6, 5, 16]]
+    assert store.call('DELETE', far_object(0))[0] == 204
+    if cache == 'true': whole()
+    else: without(tables=('far',), why='a file of this table is missing in cold storage')
+    assert rows(count('both')) == ALL and store.call('PUT', far_object(0), was[0])[0] == 200
+    until('the object', lambda: query(count('far'))[0] == 200); whole()
+    # What is in memory needs no store.
+    proxy.mode = 'refuse'
+    if cache == 'true': whole()
+    else: without()
+    proxy.mode = 'pass'; until('the cold rows', lambda: query(count('far'))[0] == 200); stop()
+# The next start knows nothing of it.
+assert store.call('DELETE', far_object(0))[0] == 204; start({**cold, **fixed}); without(tables=('far',), why='a file of this table is missing in cold storage')
+assert store.call('PUT', far_object(0), was[0])[0] == 200; until('the object', lambda: query(count('far'))[0] == 200); whole(); stop()
+print('ok: a query that is repeated asks for no object again')
 
 for mode in ('refuse', 'silent'):
     proxy.mode = mode; took = start({**cold, **fixed, **tiering}); assert took < 8, took; without(40, tables=('far',)); stop(45); print('ok: a start in %.1f s with a store that is %s' % (took, mode))
@@ -186,6 +217,30 @@ for mode in ('refuse', 'silent'):
     proxy.mode = mode; began = time.monotonic(); status, o = delete('v < 5', dry_run=True); took = time.monotonic() - began
     assert status == 207 and o['deleted_count'] == 1 and not o['success'] and 'cannot be read' in o['cold_not_examined'] and took < 150, (mode, status, o, took); print('ok: a count with a store that is %s: %.0f s' % (mode, took))
 proxy.mode = 'pass'; until('the cold rows', lambda: query(count('both'))[0] == 200); whole()
+# A delete never goes by what a query has in memory: what it takes out cannot come back. Somebody replaces an object by hand, by one with the same row and another one.
+only = [e for e in json.load(open(path))['files'] if e['state'] == 'cold' and e['key'] not in copy][-1]; there = '/%s/%s/k/both/%s-%s.parquet' % (BUCKET, PREFIX, only['key'][:-len('.parquet')], only['tag'])
+old = store.call('GET', there)[1]; made = tempfile.mkdtemp(prefix='arc-cold-made-'); one = made + '/one.parquet'; open(one, 'wb').write(old)
+def cli(sql): return subprocess.run([CLI, '-csv', '-noheader', '-c', "SET TimeZone = 'UTC'; " + sql], capture_output=True, text=True, check=True, timeout=60).stdout.strip()
+v = cli("SELECT v FROM '%s'" % one)
+for more, files_left in (('77', 1), (v, 0)):
+    whole(); assert asked(whole) == []
+    cli("COPY (SELECT * FROM '%s' UNION ALL SELECT * REPLACE (%s::BIGINT AS v) FROM '%s') TO '%s.new' (FORMAT parquet)" % (one, more, one, one)); assert store.call('PUT', there, open(one + '.new', 'rb').read())[0] == 200
+    for dry in ({'dry_run': True}, {}):
+        status, o = delete('v = ' + v, **dry); assert 'cold_deleted_files' not in o and o['deleted_count'] == 0 and len(o.get('cold_files', [])) == files_left, (more, dry, status, o)
+        assert status == (200 if dry and files_left else 207), (more, dry, status, o)
+    assert [e['state'] for e in json.load(open(path))['files'] if e['key'] == only['key']] == ['cold'] and store.call('GET', there)[1] != old
+    # Queries still have the old one in memory: a delete reads under a name of its own, which the store never sees.
+    assert asked(whole) == [] and not [p for p in proxy.paths if 'row-delete' in p or 'requester' in p]
+    assert store.call('PUT', there, old)[0] == 200; until('the object', lambda: query(count('both'))[0] == 200); whole()
+# The delete's own name for an object would make these take out what a query leaves out.
+for where in ("v < 5 AND filename <> 'x'", 'v < 5 AND "FileName" IS NOT NULL'):
+    status, o = delete(where); assert status == 400 and 'cannot use filename while' in o['error'], (where, status, o)
+    proxy.mode = 'refuse'; status, o = delete(where); proxy.mode = 'pass'; assert status == 400, (where, status, o)
+whole()
+until('the cold rows', lambda: query(count('both'))[0] == 200); whole()
+# What other queries have in memory stays there: a delete that looks at every file costs them nothing.
+whole(); status, o = delete('v < 5', dry_run=True); assert status == 200 and len(o['cold_deleted_files']) == 4 and asked(whole) == [], (status, o)
+shutil.rmtree(made); print('ok: a delete looks at the objects as they are now')
 # One file there and one here. The first has a hot copy, which must not bring the row back.
 status, o = delete('v IN (0, 5)'); assert status == 200 and o['deleted_count'] == 2 and len(o['cold_deleted_files']) == 1 and o['affected_files'] == 2, (status, o)
 assert rows(count('both')) == [[4, 4, 10]] and [e['state'] for e in json.load(open(path))['files']].count('cold') == 3
@@ -282,7 +337,7 @@ print('ok: settings that cannot work')
 # Keys that nobody gives, and a store that refuses them: local data does not wait for that.
 asked = {'AWS_CONTAINER_CREDENTIALS_FULL_URI': 'http://127.0.0.1:%d/keys' % service.server_port}
 for status, env in ((403, {**cold, **tiering, **asked}), (503, {**cold, **asked})):
-    Service.status = status; took = start(env); assert took < 12, took; without(); assert 'Arc keeps trying' in said() and 'refused to say' not in said()
+    Service.status = status; took = start({**env, **uncached}); assert took < 12, took; without(); assert 'Arc keeps trying' in said() and 'refused to say' not in said()
     if status == 403: stop(); continue
     # They come later, without another start, and last for seconds.
     Service.status, Service.life = 200, 12; until('the cold rows', lambda: query(count('far'))[0] == 200, 45); whole()
@@ -293,9 +348,9 @@ start({**cold, COLD + 'S3_ACCESS_KEY': 'OTHERCANARY', COLD + 'S3_SECRET_KEY': SE
 # A file that is gone, and a wrong prefix.
 start({**cold, **fixed, COLD + 'S3_PREFIX': 'arc'}); without(why='a file of this table is missing in cold storage'); stop()
 print('ok: a wrong prefix')
-text = said()
+text = said(); assert 'Cannot count the rows of files in cold storage' in text and 'row-delete' not in text
 assert not [p for p in proxy.paths + secure.paths if not p.startswith(('GET ', 'HEAD '))], 'only reads'
 for secret in ('CANARY',): assert secret not in text, text[max(0, text.find(secret) - 200):][:400]
 for x in heard:
-    for name in ('CANARY', BUCKET, ':%d' % proxy.port, ':%d' % secure.port, 'abcd1234', '127.0.0.1'): assert name not in x, (name, x[:600])
+    for name in ('CANARY', 'row-delete', BUCKET, ':%d' % proxy.port, ':%d' % secure.port, 'abcd1234', '127.0.0.1'): assert name not in x, (name, x[:600])
 print('ok: %d answers name no key, bucket or address' % len(heard))
