@@ -186,6 +186,13 @@ def dropping(p):
         assert p.files() == ["a"], (what, "no new table")
         assert int(p.row().split("-")[0]) == 0, (what, "not a new table")
 
+    # Somebody reads the catalog all the time: the drop does not wait for them.
+    with contextlib.closing(sqlite3.connect(p.catalog)) as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM iceberg_tables").fetchall()
+        begun = p.run([], drop="begin")
+        assert begun["durable"].strip() == "true" and begun["problems"].strip() == "", begun
+    p.back_to(whole)
     first = p.run([], drop="begin")
     assert first["durable"].strip() == "true" and reads("begin") is None and not os.path.exists(f"{where}/version-hint.text"), first
     begun = p.save()

@@ -171,17 +171,20 @@ The backup of the port leaves the warehouse out today. It has to copy the metada
 
 ## 7. Deleting a database
 
-1. **Begin**, after all checks and before any data is deleted. One transaction writes down the drop in a table of our own, `arc_iceberg_drops`, with a new id and the `table-uuid` of each table, and deletes the tables' rows. Then a checkpoint puts the catalog on the disk. Then the hints are removed. Readers now find no table, and not one with missing files.
-2. The data is deleted.
-3. **End**, when the passes of the database have ended: the rest of the metadata is removed, and then the record.
+1. **Look**, before ingest is sealed: which tables there are, and the `table-uuid` of each. Only reads.
+2. **Begin**, before any data is deleted. One transaction writes down the drop in a table of our own, `arc_iceberg_drops`, with a new id and the `table-uuid`s, and deletes the tables' rows, if they are still what the look saw; otherwise it looks again. The commit is synced. Then the hints are removed. Readers now find no table, and not one with missing files.
+3. The data is deleted.
+4. **End**, when the passes of the database have ended: the rest of the metadata is removed, and then the record.
 
-- **No file goes before the catalog is on the disk.** SQLite does not sync each commit here, so a power loss can take the last ones back. A row that is back without its files would be an error at each pass, for ever. When the catalog cannot be written, which a full disk can cause, no metadata is touched and the delete of the database goes on all the same. The caller lets no pass of the database run and begins again, at the latest once the data is gone.
-- **While the record is there, no table of the database can be made or repaired.** The transaction that changes a row looks for it, and so do a pass at its start and publishing. A pass that is past these looks can still write files, which is why the end waits for it. The server cancels a running pass and waits for at most 2 seconds, because ingest is sealed at that moment; the end can come later.
-- **The end** takes everything that the directory has for this database, because no other pass can be there. It is complete when no hint and no `v<N>` is left; a manifest that cannot be removed is named in the log and holds nothing up. When it is not complete, the record stays, and the end is repeated before the next pass. An end with the id of an earlier drop does nothing. A delete that is repeated keeps what is written down, and gets a new id.
-- **After a restart** others can have been at work: a restored catalog holds an old record, and Go Arc does not know the record at all. So a table that has a row now stays as it is. In the other directories only metadata with a `table-uuid` of the record goes. What belongs to another table, or cannot be read, stays, with a line in the log, and then the manifests do too, for the sweep. The hint stays only with a version that stays. The start of the server does not wait for this, only the passes of the database do.
-- Only a directory with exactly the name counts. On a file system that ignores case, another spelling is another database.
-- The begin and the end also run for a database without data (404), and with the export off, so that no old table waits for a new database of that name. A database without tables gets a record too: its first pass can be running.
-- The record has the directory, so a drop ends in the right place when `iceberg.warehouse` was changed before the restart.
+- **No file goes before the record is on the disk.** SQLite does not sync each commit here, so a power loss can take the last ones back. A row that is back without its files would be an error at each pass, for ever. So this commit runs with `synchronous = FULL` and `fullfsync = 1`, and the setting is checked inside of the transaction, because all writers share the connection. A checkpoint would do too, but one that waits for readers of the catalog, while ingest is sealed. The end syncs the record again before it removes anything: it can come from a process that was killed in the middle.
+- **When the catalog cannot be written**, which a full disk can cause, no metadata is touched and the delete of the database goes on all the same. The caller lets no pass of the database run and begins again, at the latest once the data is gone. Only the process knows of such a drop: a restart before the second try loses it, and the tables then name files that are gone (see the end of this section).
+- **One table that cannot be read stops nothing.** Without a `table-uuid` from the row's version or the hinted one, those of all published versions count, and the format of the rest does not matter. When there is none at all, the record says so, and the log names the table.
+- **While the record is there, no table of the database can be made or repaired.** The transaction that changes a row looks for it, and so do a pass at its start and publishing, which takes its hint back when a drop began meanwhile. A pass that is past these looks can still write other files, which is why the end waits for it. The server cancels a running pass and waits for at most 2 seconds, because ingest is sealed at that moment; the end can come later.
+- **The end** takes everything that the directory has for this database, because no other pass can be there. It is complete when no hint and no `v<N>` is left and the directories are synced; a manifest that cannot be removed is named in the log and holds nothing up. When it is not complete, the record stays, and the end is repeated before the next pass. An end with the id of an earlier drop does nothing. A delete that is repeated keeps what is written down, and gets a new id.
+- **After a restart** others can have been at work: a restored catalog holds an old record, and Go Arc does not know the record at all. So a table that has a row now stays as it is. In the other directories only metadata with a `table-uuid` of the record goes, or without any when the record says that none was found. What belongs to another table, or is damaged beside versions that were known, stays, with a line in the log, and then the manifests do too, for the sweep. The hint stays only with a version that stays. A published version that the disk refuses to give is tried again, and stays after the last try. The start of the server does not wait for this, only the passes of the database do.
+- Only a directory with exactly the name counts. On a file system that ignores case, another spelling is another database. Directories with a name that the storage layer hides, such as `x.part`, are not looked at: no table that ingest makes has one.
+- All steps also run for a database without data (404), and with the export off, so that no old table waits for a new database of that name. A database without tables gets a record too: its first pass can be running.
+- The record has the directory, so a drop ends in the right place when `iceberg.warehouse` was changed before the restart. A second delete of the same database first ends the one in the old place.
 
 If data is left, because the delete stopped half-way, Arc still shows the database, and the next pass makes a new table from what is there. A database that is created again gets a new `table-uuid`, in a directory without old versions.
 
@@ -212,8 +215,9 @@ service Export {
     fn changed(database, measurement)             // look again soon; never waits
     fn publishes(database, measurement) -> bool   // whether a snapshot can name its files; true from before the first pass takes its view
     fn settle(database, measurement, limit_ns) -> bool  // a pass now, see 5
-    fn begin_drop(database) -> Dropped            // step 1 of section 7; never fails
-    fn end_drop(Dropped)                          // step 3
+    fn look(database) -> Tables fails { Error }   // step 1 of section 7
+    fn begin_drop(Tables) -> Dropped              // step 2; never fails
+    fn end_drop(Dropped)                          // step 4
     fn pause()                                    // until the restart, after a restore of the catalog
 }
 ```
