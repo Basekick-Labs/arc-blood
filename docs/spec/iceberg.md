@@ -100,6 +100,17 @@ Names that are not data:
 
 All additions and removals of one UTC day go into the same commit. The new files of a commit are spread over manifests of at most 64 MiB in memory, and a commit whose metadata could not be read again fails before anything is written. Days that only get files may be spread over several commits, at most 256 files in each.
 
+### The queue
+
+One queue has all tables. A worker takes one, makes one pass (one commit at most), cleans when it is time, and gives it back; there are never two passes of a table at once. A large table goes back to the queue after each commit, so others get their turn.
+
+- **Order**: first tables that somebody waits for, then those that are due the longest. One worker takes only tables that somebody waits for, so large tables in the others cannot keep them waiting. It does not clean: it asks for an ordinary pass that does.
+- **When due**: at once for a job; for a flush not before `ingest_export_interval` after the last pass began; all tables each `reconcile_interval`, and once after a start. A request during a pass asks for another one, because the list of that pass can be older.
+- **A failure** waits `ingest_export_interval`, then twice as long each time, at most `reconcile_interval` and at least a second. New files do not make it sooner, and whoever wants to remove files is told at once. The status keeps the text, and since when.
+- **A day that waits** is no failure. The rest of the table is published as ever, and only the tries that nobody asked for get rare in the same way.
+- **A quiet table** costs one list of its files and a look at the catalog's row and the hint. When the list (names, sizes, times) and the version are those of a pass that had nothing to do, no manifest and no footer is read. This is kept in memory only, so after a start each table is read once. Damage to a manifest of a quiet table is therefore found by the next pass with a change.
+- **A pause** (restore) and a **block** of one database (delete) tell running passes to end and wait for them with a limit. When the time is over, all is as before.
+
 ### Files that a snapshot names must not vanish
 
 Go deletes first and exports afterwards. Between the two, an external query of the current snapshot fails because a file is missing. The port turns that around **[diff]**: whoever removes files calls `Export.settle(measurement, limit)` when Arc's own queries no longer see them, and removes them afterwards. The call means only "run a pass of this measurement now and wait for it". It takes no list of paths: what counts is what the view says, so files that are shown again come back by themselves.
