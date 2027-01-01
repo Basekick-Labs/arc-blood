@@ -32,7 +32,7 @@ It rewrites the parts between the markers, and puts the full lists into `target/
 | 15 | **MQTT** over `ws://` and `wss://`, with client certificates, or without a check of the broker's | such a subscription is refused, with the reason | nobody: the last two need Blood's TLS client |
 | 16 | **DuckDB extensions**, `database.extensions` | stops the start | nobody |
 | 19 | **Cache for files on S3**, `query.enable_s3_cache` | stops the start | nobody |
-| 20 | **Looking into the process**: `/api/v1/debug/memstats`, `/duckdb-memory`, `/free-os-memory`, and pprof with `ARC_DEBUG_PPROF` | 404. The first and the last are about Go's runtime; what DuckDB holds would be as useful here | nobody |
+| 20 | **Looking into the process**: `/api/v1/debug/memstats`, `/free-os-memory`, and pprof with `ARC_DEBUG_PPROF` | 404. What DuckDB uses is in `/api/v1/debug/duckdb-memory`, and how much the process holds in `/metrics`. Missing is what DuckDB has freed and its allocator keeps (Linux), and resident memory by kind; the rest is about Go's runtime ([spec](spec/core.md)) | nobody |
 | 22 | **Parquet**: pages of version 2, page index, no statistics | version 1 is written, and the start says so when one of them is set. Readers do not notice | nobody: needs Blood's `parquet` |
 | 23 | **Imports at the same time**: `ingest.import_write_concurrency` = 0, the default | one import at a time. Go Arc takes the number from memory and cores. The start says so | nobody |
 | 24 | **Results with UNION, BIGNUM or GEOMETRY** | 501; Go Arc gives GEOMETRY as base64 | nobody |
@@ -194,7 +194,7 @@ What no case covers yet is listed in [conformance.md](spec/conformance.md).
 | DELETE | `/api/v1/databases/:name` | admin | yes |
 | GET | `/api/v1/databases/:name` | read | yes |
 | GET | `/api/v1/databases/:name/measurements` | read | yes |
-| GET | `/api/v1/debug/duckdb-memory` | admin | **no** |
+| GET | `/api/v1/debug/duckdb-memory` | admin | yes |
 | POST | `/api/v1/debug/free-os-memory` | admin | **no** |
 | GET | `/api/v1/debug/memstats` | admin | **no** |
 | POST | `/api/v1/delete` | admin | yes |
