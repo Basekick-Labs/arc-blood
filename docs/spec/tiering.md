@@ -65,7 +65,7 @@ What a query does with `.Cold`:
 
 **The other units** learn of it through one service, which `pkg/compaction` declares and this unit provides, so that compaction does not depend on tiering:
 
-- `Elsewhere.keys(prefix)`: hot files that never count, and undecided ones. `OpenJobs.hidden(prefix)` adds them to its own. Compaction and retention ask that. DELETE asks `blocked`, and the deletion of a database asks both. Section 7 says what is still missing before files are moved. `OpenJobs.view` does not count undecided files among them: queries still read those.
+- `Elsewhere.keys(prefix)`: hot files that never count, and undecided ones. `OpenJobs.hidden(prefix)` adds them to its own. Compaction and retention ask that. DELETE asks `blocked`, and the deletion of a database asks that and the lists themselves. Section 7 says what is still missing before files are moved. `OpenJobs.view` does not count undecided files among them: queries still read those.
 - `Elsewhere.blocked(prefix)`: why nobody may change files under it now, be it a day, a table or a database. `OpenJobs.hidden(prefix)` fails with that reason, except for the empty prefix.
 - `Elsewhere.before_delete(files)`: called under the hold, right before hot files are deleted. It takes `copying` entries away, puts their objects into `drop`, and returns when that is on the disk. When it fails, also because the table is blocked, nothing is deleted. Compaction calls it at the end of a job and in recovery; `replace_file` leaves the old file to recovery. Retention, a DELETE of whole files and the deletion of a database call it as well. A move takes no file that an unfinished job names (`OpenJobs.may_name`).
 
