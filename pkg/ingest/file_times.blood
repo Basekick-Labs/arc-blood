@@ -1,0 +1,87 @@
+namespace ingest
+
+// The first and last `time` of the files that this server has written, so that a query can leave out those without a row that it
+// wants. The name of a data file is never used for a second content by a flush, so a note stays true as long as nobody else
+// puts a file in its place. A restore does, see [[FlushEvents.sealed]].
+
+/// The times in a file, in microseconds since 1970, of all its rows, and which columns it has.
+@derive(Copy, Eq, Show)
+pub struct FileTimes { pub first_us: i64, pub last_us: i64, pub columns: (u64, u64) }
+
+/// So many files are remembered: with a flush every 5 s, an hour of 360 measurements.
+pub const MOST_FILE_TIMES: u64 = 262_144
+
+pub shareable service KnownTimes {
+    fn note(key: str, times: FileTimes);
+    /// For each key what is known. Nothing is known of files that others wrote, or that were there before the start, or are long ago.
+    fn of(keys: [str]) -> Vec<Option<FileTimes>>;
+    fn forget_all();
+}
+
+/// With `query.file_time_pruning = false`.
+pub layer KnownTimes.None: KnownTimes {
+    fn note(_key: str, _times: FileTimes) {}
+    fn of(keys: [str]) -> Vec<Option<FileTimes>> { Vec.filled(keys.len(), .None) }
+    fn forget_all() {}
+}
+
+priv struct TimesState {
+    /// Where a file is in `ring`, by a hash of its key.
+    at: Map<(u64, u64), u64>
+    /// In the order in which they came. When it is full, the oldest goes.
+    ring: Vec<((u64, u64), FileTimes)>
+    next: u64
+}
+
+priv fn new_times() -> std.sync.Shared<std.sync.Mutex<TimesState>> { std.sync.Shared.new_mutex(TimesState { at: Map.new(), ring: [], next: 0 }) }
+priv fn end_times(move s: std.sync.Shared<std.sync.Mutex<TimesState>>) { std.sync.Shared.release_mutex(move s) }
+
+/// `most`: see [[MOST_FILE_TIMES]].
+pub layer KnownTimes.Live(on: bool, most: u64): KnownTimes {
+    let state: std.sync.Shared<std.sync.Mutex<TimesState>> = new_times()
+    defer end_times(move state)
+
+    fn note(key: str, times: FileTimes) {
+        if !on { return }
+        let id = text_hash(key)
+        state.with_mutex { mut s =>
+            if s.at.contains(id) { return }
+            if s.ring.len() < most {
+                s.at.insert(id, s.ring.len())
+                s.ring.push((id, times))
+                return
+            }
+            let place = s.next
+            let _ = s.at.remove(s.ring[place].0)
+            s.ring[place] = (id, times)
+            s.at.insert(id, place)
+            s.next = (place + 1) % most
+        }
+    }
+    fn of(keys: [str]) -> Vec<Option<FileTimes>> {
+        if !on { return Vec.filled(keys.len(), .None) }
+        let ids: Vec<(u64, u64)> = [text_hash(k) for k in keys]
+        state.with_mutex { mut s => [if s.at.get_cloned(id) is .Some(i) { .Some(s.ring[i].1) } else { .None } for id in ids] }
+    }
+    fn forget_all() {
+        state.with_mutex { mut s =>
+            s.at = Map.new()
+            s.ring = []
+            s.next = 0
+        }
+    }
+}
+
+/// 128 bits of it, because clients choose the names.
+fn text_hash(text: str) -> (u64, u64) {
+    let all = std.crypto.sha256(std.bytes.of_str(text))
+    let (a, b) = (0u64, 0u64)
+    for i: u64 in 0..8 {
+        a = a << 8 | all[i].to_u64()
+        b = b << 8 | all[i + 8].to_u64()
+    }
+    (a, b)
+}
+
+/// The same for two files only when they have the same columns, in this order, spelled alike and with the same types.
+fn columns_hash(schema: [parquet.Field]) -> (u64, u64) { text_hash(std.text.join(["${f.name.len()}:${f.name}:${f.column_type}" for f in schema], ",")) }
