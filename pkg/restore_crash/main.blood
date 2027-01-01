@@ -1,0 +1,59 @@
+namespace restore_crash
+
+fn say(line: str) needs { std.sys.Stdio } { let _: Option<()> = try std.sys.Stdio.write_out("$line\n") }
+
+/// `restore_crash DIR BACKUP MODE` starts as the server does with the data in `DIR/data/` and the backups in `DIR/backups/`, and says what it did
+/// with a restore that was cut off. With a backup it restores that, and says how it went. It kills itself at disk call `CRASH_AT`.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, duckdb.Native, std.Log.Null } {
+        let (dir, id) = (std.sys.Env.arg(0) ?? "", std.sys.Env.arg(1) ?? "")
+        let mode: backup.Mode = match std.sys.Env.arg(2) ?? "" { "merge" => .Merge, "append" => .Append, _ => .Replace }
+        let at = std.num.parse_u64(std.sys.Env.var("CRASH_AT") ?? "") ?? 0
+        let db = duckdb.open() catch { e => return failed(e.message) }
+        defer duckdb.close(db)
+        let calls = std.sync.Shared.new_atomic<u64>(0)
+        provide { crash_fs.CrashFs(at, "", move calls) } {
+            let why = ""
+            try {
+                // Before anything else looks at the files.
+                say(match backup.settle_swap("$dir/data/")? { .Nothing => "start nothing", .Completed(_) => "start completed", .TakenBack(_) => "start taken back" })
+                provide {
+                    storage.Storage.Local([storage.LocalStore { id: .Hot, path: "$dir/data" }, storage.LocalStore { id: backup.STORE, path: "$dir/backups" }]),
+                    compaction.FileLocks.Live(compaction.child_lock("$dir/data")), compaction.OpenJobs.Live, compaction.Readers.Live(std.time.seconds(5)), backup.UnpublishedRuns.None,
+                    ingest.FlushStore.Hot, ingest.Schemas.Live(true), ingest.FlushEvents.Ignore, storage.NameTime.Live, wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}),
+                } { run(db, id, mode)? }
+            } catch {
+                backup.SwapFailed { text, .. } => why = text.clone()
+                storage.Error { text, .. } => why = text.clone()
+                std.sys.IoError { path, .. } => why = path.clone()
+                compaction.Busy { reason, .. } => why = reason.clone()
+                std.tasks.Cancelled {} => why = "cancelled"
+            }
+            if why.is_empty() { 0 } else { failed(why) }
+        }
+    }
+}
+
+fn failed(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    1
+}
+
+fn run(db: duckdb.Db, id: str, mode: backup.Mode)
+    needs { storage.Storage, duckdb.Native, compaction.OpenJobs, compaction.FileLocks, compaction.Readers, ingest.Buffer, ingest.Schemas, wal.Wal, backup.UnpublishedRuns, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks }
+    fails { storage.Error, compaction.Busy, std.tasks.Cancelled }
+{
+    {
+        let hold = compaction.FileLocks.hold("", std.time.seconds(10))?
+        defer compaction.FileLocks.release(move hold)
+        compaction.OpenJobs.sync(hold)
+        // With a backup the restore has to do this.
+        if id.is_empty() { let _ = compaction.recover(compaction.Scope {}, { || false })? }
+    }
+    compaction.OpenJobs.let_queries_read()
+    if id.is_empty() { return }
+    match try backup.restore_data(db, backup.RestoreOrder { id: id.clone(), mode }, backup.RestoreWaits {}, { || .None }, std.u64.MAX) {
+        .Ok(r) => say("restored ${r.added} ${r.removed} ${r.replaced} ${r.unchanged}")
+        .Err(e) => say("refused ${e.restart} ${e.text}")
+    }
+}
