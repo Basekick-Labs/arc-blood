@@ -113,7 +113,7 @@ The file is parsed as a whole before anything is written, and all its rows are o
 | 5 | the file is over `ingest.max_import_size`, or breaks off | 413 as in section 2; 400 `failed to read uploaded file: unexpected EOF` |
 | 6 | no bytes | 400 `file is empty` |
 | 7 | the database is being deleted, or the buffer takes no imports now: 18b to 18d of section 2, before the work of reading | the same |
-| 7b | as many Parquet files are read as may write at once, for longer than `ingest.import_queue_timeout_ms` | 503 `import rejected (retry): other Parquet imports kept the reader busy for ingest.import_queue_timeout_ms; nothing was written, retry`, `X-Arc-Ingest-Refused: import_queue`, `Retry-After: 5` |
+| 7b | as many Parquet files are read as may be at once, or an import before this one waits to read alone, for longer than `ingest.import_queue_timeout_ms` | 503 `import rejected (retry): other Parquet imports kept the reader busy for ingest.import_queue_timeout_ms; nothing was written, retry`, `X-Arc-Ingest-Refused: import_queue`, `Retry-After: 5` |
 | 7c | the upload can't be written to the disk, or DuckDB does not start | 503 `import rejected (retry): cannot write the temporary file: <why>; nothing was imported`, or `...: the reader of Parquet files cannot be started; nothing was written` |
 | 8 | it does not end with a Parquet footer that can be read | 422 `failed to read parquet file: <why>` |
 | 9 | the names of its columns | 14 of section 2 |
@@ -196,7 +196,7 @@ when one of them runs out of memory, as Kubernetes does with cgroup v2, a reader
   than its part: the process holds that beside what DuckDB counts.
 - Who comes first is served first, for a reader and then for the turn to write. An import that waits to read alone lets the readers before it end, and nobody behind it starts. Each wait ends
   after `ingest.import_queue_timeout_ms` with the 503 of row 7b or 18 and nothing written, also for a large file whose predecessors take longer. Until then the client sees an open request.
-  A wait also ends when the client closes the connection: who sends the file again would have its rows twice. **[diff]**
+  A wait also ends when the client closes the connection, or only its sending side, with a 503 and `Retry-After: 1`: who sends the file again would have its rows twice. **[diff]**
 - What the import has read and not written yet is outside of this memory, as with CSV.
 - Each import has a directory `<database.temp_directory>/import/<random>`, mode 0700, with the upload, mode 0600, and what DuckDB puts on the disk. It is removed when the import
   ends. What a killed server left there is removed at the next start, once it is a minute old. A server holds a lock on `.reader.lock` in each directory that it uses, so another one with the same temporary directory leaves it alone.
