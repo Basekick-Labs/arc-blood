@@ -295,11 +295,19 @@ New columns go into a `_schema/` file with the mark before the data file is stor
 | `decimal_columns`, `default_decimal_columns` | none; in the environment variable, spaces separate the entries of the first | 5b |
 | `import_write_concurrency`, `import_queue_timeout_ms`, `max_import_size` | 0, 30000, 500MB | import unit |
 
-`buffer_options` reads them. `write_page_index` and `max_write_bytes_in_flight` only log a warning when they are on, and `write_statistics` when it is off. A wrong `decimal_columns` or `default_decimal_columns` logs `Invalid decimal columns config, decimal support disabled: ...`, and the server starts without decimal columns, as Go does. **[run]**
+`buffer_options` reads them. `write_page_index` only logs a warning when it is on, and `write_statistics` when it is off. A wrong `decimal_columns` or `default_decimal_columns` logs `Invalid decimal columns config, decimal support disabled: ...`, and the server starts without decimal columns, as Go does. **[run]**
 
 `max_buffered_bytes = auto` is half of the memory that the process may use, or off when the system does not say how much that is. The start logs the limit with Go's lines. That memory, and not the limit, is `arc_buffer_memory_limit_bytes`. `arc_buffer_memory_pressure` is 1 while the rows that wait take at least half of it, also without a limit. The first time the log has a warning, and again after they took less than 40 %. A second warning comes at 80 % of the limit, and again after they took less than 64 % of it. (`internal/ingest/arrow_writer.go:1925-1985`, `buffer_full.go`; read)
 
 **[diff]** The memory is the lowest of the machine's and the limits of the process's control groups, up to the top one. Go reads only the top one and the process's own, and lowers it to `memory.high`, which the port does not read.
+
+`max_write_bytes_in_flight` limits how many bytes of write bodies are decompressed and read at once (`internal/api/write_admission.go`; read). It holds for line protocol, MessagePack and TLE, not for imports, MQTT, continuous queries or the replay of the log.
+
+- A write takes room before its body is decompressed: what the body says it becomes (the last four bytes of gzip, at most 1032 times the body; the first frame's header of zstd), at least its own size. Once it is decompressed the room is set to the real size. It gives the room back at its end.
+- Without enough room it waits for `write_admission_wait_ms` (0 to 10000), in the order of arrival: a small write does not pass a large one. Then it gets 503 (section 7). A body larger than all the room gets in when nobody else has any.
+- A write that needs more than it said gets it at once if it fits or if it is alone. Otherwise it gives its room back and waits again for all of it.
+- With the limit on, a license that has ended is the answer before the body is looked at, so before `Empty request body` and other faults of the body. So it is in Go.
+- `auto` is a 32nd of the memory, at least 1 MiB, or off when the memory is not known. The start logs the limit with Go's lines.
 
 ## 7. Refusals (R:690-745, `internal/ingest/refusal.go`; read)
 

@@ -105,9 +105,17 @@ priv fn Hall.let_in(mut h: Hall) -> Option<std.sync.Shared<std.sync.WaitFlag>> {
     .Some(std.mem.replace(mut h.changed, std.sync.Shared.new(std.sync.WaitFlag.new())))
 }
 
-pub layer WriteRoom.Live(o: RoomOptions): WriteRoom needs { arc_metrics.Metrics, std.tasks.Tasks } {
+/// Without a limit: for tests.
+pub layer WriteRoom.Unlimited: WriteRoom {
+    fn open() -> u64 { 0 }
+    fn take(_id: u64, _bytes: u64) -> bool { true }
+    fn close(_id: u64) {}
+}
+
+pub layer WriteRoom.Live(o: RoomOptions): WriteRoom needs { arc_metrics.Metrics, std.sys.Clock, std.Log } {
     let hall: std.sync.Shared<std.sync.Mutex<Hall>> = new_hall(o)
     defer end_hall(move hall)
+    let told: std.sync.Mutex<Told> = nothing_told()
 
     fn open() -> u64 {
         if o.bytes == 0 { return 0 }
@@ -130,14 +138,14 @@ pub layer WriteRoom.Live(o: RoomOptions): WriteRoom needs { arc_metrics.Metrics,
         let turn = match asked {
             .Granted => return true,
             .Refused => {
-                arc_metrics.Metrics.add(arc_metrics.WRITE_ADMISSION_REJECTIONS, 1)
+                tell_refusal(told)
                 return false
             },
             .Waits(turn) => turn,
         }
         arc_metrics.Metrics.add(arc_metrics.WRITE_ADMISSION_WAITS, 1)
         if await_turn(hall, turn, id, std.u64.saturating_add(std.sync.wait_clock_ns(), std.u64.saturating_mul(o.wait_ms, 1_000_000))) { return true }
-        arc_metrics.Metrics.add(arc_metrics.WRITE_ADMISSION_REJECTIONS, 1)
+        tell_refusal(told)
         false
     }
 
@@ -173,4 +181,41 @@ priv fn await_turn(hall: std.sync.Shared<std.sync.Mutex<Hall>>, turn: u64, id: u
         if move next is .Some(f) { announce(move f) }
         return got
     }
+}
+
+const IN_FLIGHT: str = "write_bytes_in_flight"
+const NO_ROOM: str = "write refused: the write bodies being parsed on this node reached ingest.max_write_bytes_in_flight and stayed there for ingest.write_admission_wait_ms; nothing was written, retry"
+
+priv fn tell_refusal(told: std.sync.Mutex<Told>) needs { arc_metrics.Metrics, std.sys.Clock, std.Log } {
+    arc_metrics.Metrics.add(arc_metrics.WRITE_ADMISSION_REJECTIONS, 1)
+    let now = std.sys.Clock.now()
+    let suppressed = std.sync.Mutex.with(told, |mut t: Told| -> Option<u64> { t.tell(now) })
+    if suppressed is .Some(n) {
+        std.Log.warn("Writes refused on this node (retryable): write bodies being parsed reached ingest.max_write_bytes_in_flight for ingest.write_admission_wait_ms; logged once per reason every 30s, see arc_ingest_write_bytes_in_flight and arc_ingest_write_admission_rejections_total", [
+            .Str("reason", IN_FLIGHT), .Int("suppressed", n.to_i64()), .Str("error", NO_ROOM),
+        ])
+    }
+}
+
+/// The room for a body before it is decompressed: what it says it becomes, at least its own size, and at most
+/// `cap`, above which it is refused anyway.
+fn room_for(raw: [u8], cap: u64) -> u64 {
+    let says = gocompat.declared_size(raw) ?? 0
+    std.num.max(raw.len(), if cap > 0 { std.num.min(says, cap) } else { says })
+}
+
+/// Takes the room for a write. With an answer the write is refused, and nothing of it may be kept. Call
+/// [[WriteRoom.close]] in every case. Without a limit it only returns.
+///
+/// What refuses a write anyway comes first, so that such a write takes no room from others.
+pub fn take_room(room: u64, protocol: str, raw: [u8], cap: u64) -> Option<Written> needs { WriteRoom, WriteStop } {
+    if room == 0 { return .None }
+    if license_refusal(protocol) is .Some(w) { return .Some(move w) }
+    resize(room, room_for(raw, cap))
+}
+
+/// Sets the room to the size of the decompressed body, before it is read. With an answer the write is refused.
+pub fn resize(room: u64, bytes: u64) -> Option<Written> needs { WriteRoom } {
+    if WriteRoom.take(room, bytes) { return .None }
+    .Some(Written { status: 503, body: error_json("Write rejected (retry): $NO_ROOM"), retry_after: 1, refused: IN_FLIGHT.clone() })
 }
