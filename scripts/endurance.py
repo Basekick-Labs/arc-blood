@@ -38,13 +38,13 @@ options.add_argument('bin', nargs='?'); options.add_argument('--minutes', type=f
 options.add_argument('--rate', type=int, default=0, help='rows in a second; 2000, or 400 in a run of less than 30 minutes'); options.add_argument('--s3', action='store_true'); options.add_argument('--license'); options.add_argument('--cold', action='store_true', help='with moves to cold storage'); options.add_argument('--out')
 options.add_argument('--seed', type=int, default=1); options.add_argument('--memory', default='2GB', help='of DuckDB; compaction gets half'); options.add_argument('--compaction-memory', help='another limit for compaction'); options.add_argument('--threads', type=int, default=4)
 options.add_argument('--buffered', default='auto', help='ingest.max_buffered_bytes'); options.add_argument('--selftest', action='store_true')
+options.add_argument('--least-free', type=int, metavar='GB', help='a disk that is fuller than this ends the run; 20, or 2 in a run of less than 30 minutes')
 A = options.parse_args()
 LONG, MB, DAY = A.minutes >= 30, 1 << 20, 86_400_000_000
 RATE = A.rate or (2000 if LONG else 400)
 # A query reads files, and rows get there some seconds after their write was acknowledged. So long a query may not know them.
 SEEN = 60 if LONG else 15
-# A disk that is fuller than this ends the run.
-LEAST_FREE = (20 if LONG else 2) << 30
+LEAST_FREE = (A.least_free or (20 if LONG else 2)) << 30
 
 # ---------------------------------------------------------------- growth
 
@@ -655,7 +655,7 @@ def sample(broker):
         for name in ('arc_buffer_memory_pressure', 'arc_buffer_bytes_buffered', 'arc_buffer_records_buffered_total', 'arc_buffer_records_written_total'): s[name] = float((re.search('^%s (.*)$' % name, text, re.M) or [0, 0])[1])
         if fields is None: fields = csv.DictWriter(f, list(s)); fields.writeheader()
         fields.writerow(s); f.flush(); (samples if phase == 'calm' else flood_samples).append(s); taken += 1
-        if shutil.disk_usage(root).free < LEAST_FREE: wrong('less than 20 GB of disk are free')
+        if shutil.disk_usage(root).free < LEAST_FREE: wrong('less than %d GB of disk are free' % (LEAST_FREE >> 30))
         if live.poll() is not None: wrong('the server ended by itself with', live.returncode)
         if taken % (30 if LONG else 10) == 0:
             print('%6.1f min  %d rows  %s  %d files open  %d threads  data %s in %d files  %s' % (s['at'] / 60, s['rows'], show(s['memory'], 'memory'), s['files_open'], s['threads'], show(s['data'], ''), s['data_files'], dict(done)), flush=True)
