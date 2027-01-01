@@ -2,8 +2,8 @@
 namespace iceberg_export
 
 /// The export's part of the delete of a database, in three calls, as `lifecycle.ExportedTables` has them. No pass of the database runs
-/// from the first one on until nothing of its tables is left, which can be long after the last: [[run_drops]] does that work. It
-/// has to run also when the export is off, which the server does not do yet.
+/// from the first one on until nothing of its tables is left, which can be long after the last: [[run_drops]] does that work, also
+/// while the export is off.
 pub service Drops {
     /// Waits a moment for a pass that runs, and reads which tables there are. Returns the number for the other calls.
     fn look(database: str) -> u64;
@@ -30,6 +30,8 @@ priv const TRIES: u64 = 5
 priv const LONGEST_PAUSE_MS: u64 = 60_000
 priv const LOOK_AGAIN_MS: u64 = 500
 
+priv const KEPT: str = "some tables in its namespace are not of this server's export, or are in another place, and stay; the server log names them"
+priv const NOT_REACHED: str = "its tables for other engines stay, because this server cannot tell where they are; the server log says why"
 priv const STILL_THERE: str = "its tables for other engines could not be dropped; the server log says why, and the server tries again"
 
 /// `id`: of the drop, "" before it was begun. `durable`: it is written down. `over`: the delete has ended. `old`: from an earlier process. `looks`: how often its end came as far as
@@ -57,6 +59,13 @@ pub layer Drops.Live(s: Tables): Drops needs { Queue, sql.Db, storage.Storage, s
     let all: std.sync.Shared<std.sync.Mutex<Open>> = new_open()
 
     fn look(database: str) -> u64 {
+        if !s.can_drop() {
+            return all.with_mutex { mut o =>
+                o.last += 1
+                o.cases.insert(o.last, Case { database: database.clone(), space: s.space_of(database) })
+                o.last
+            }
+        }
         // A pass that does not end in time can write files, but makes no table any more once the drop is written down.
         let _ = Queue.block(database, WAIT_FOR_PASS)
         let space = s.space_of(database)
@@ -72,12 +81,14 @@ pub layer Drops.Live(s: Tables): Drops needs { Queue, sql.Db, storage.Storage, s
 
     fn dropping(ticket: u64) -> Option<str> {
         let .Some(c) = all.with_mutex({ o => o.cases.get_cloned(ticket) }) else { return .None }
+        let other = s.name_elsewhere(c)
+        if !s.can_drop() { return first_of(s.name_left(c), other) }
         let start = std.sys.Clock.now()
         let found = begin_case(mut c)
         while !c.durable && wait_more(start, WAIT_FOR_CATALOG) { found = begin_case(mut c) }
         if !c.durable { std.Log.error("The Iceberg tables of a database that is deleted are still there, and will name files that are gone; the server tries again", [.Str("database", c.database), .Str("error", c.why)]) }
         all.with_mutex { mut o => o.cases.insert(ticket, c) }
-        if found { .Some(STILL_THERE.clone()) } else { .None }
+        first_of(found, other)
     }
 
     fn dropped(ticket: u64) {
@@ -101,6 +112,8 @@ pub layer Drops.Live(s: Tables): Drops needs { Queue, sql.Db, storage.Storage, s
     }
 
     fn take_up() fails { sql.Error } {
+        // The record stays for a start with the right settings.
+        if !s.can_drop() { return }
         for d in iceberg.drops()? {
             let database = storage.database_of(s.space_prefix, "${d.space}.db") ?? ""
             let space = iceberg.Space { space: d.space.clone(), store: .Hot, root: root_of_hot(), dir: d.dir.clone() }
@@ -165,17 +178,49 @@ fn Tables.space_of(s: Tables, database: str) -> iceberg.Space needs { storage.St
     iceberg.Space { store: .Hot, root: root_of_hot(), dir: s.dir_of(space), space }
 }
 
-/// Writes the drop down and takes the tables from the readers. True when one can still be found.
-priv fn begin_case(mut c: Case) -> bool needs { sql.Db, storage.Storage, std.Log, std.sys.Random } {
+/// Whether this server can drop anything.
+fn Tables.can_drop(s: Tables) -> bool { s.catalog && s.unknown.is_empty() }
+
+/// Says which tables of the catalog stay, when this server cannot tell where they are. A drop of before can be open too.
+fn Tables.name_left(s: Tables, c: Case) -> Option<str> needs { sql.Db, std.Log } {
+    if !s.catalog { return .None }
+    let names: Vec<str> = []
+    let open = false
+    let trouble: Result<(), sql.Error> = try {
+        for t in iceberg.catalog_tables()? { if t.space == c.space.space { names.push(t.table.clone()) } }
+        open = iceberg.drops()?.any({ d => d.space == c.space.space })
+    }
+    if trouble.is_ok() && names.is_empty() && !open { return .None }
+    let failed = if trouble is .Err(e) { "$e" } else { "" }
+    std.Log.warn("The Iceberg tables of a database that is deleted stay, and will name files that are gone. Correct the setting, restart, and repeat the delete",
+        [.Str("database", c.database), .Str("tables", std.text.join(names, ", ")), .Str("reason", s.unknown), .Str("error", failed)])
+    .Some(NOT_REACHED.clone())
+}
+
+/// The same for the tables of a catalog in another file.
+fn Tables.name_elsewhere(s: Tables, c: Case) -> Option<str> needs { std.Log } {
+    if s.why_elsewhere.is_empty() { return .None }
+    let names = [t.table.clone() for t in s.elsewhere if t.space == c.space.space]
+    if names.is_empty() && !s.elsewhere.is_empty() { return .None }
+    std.Log.warn("A catalog that this server does not use can have Iceberg tables of a database that is deleted. They stay, and will name files that are gone",
+        [.Str("database", c.database), .Str("tables", std.text.join(names, ", ")), .Str("reason", s.why_elsewhere)])
+    .Some(NOT_REACHED.clone())
+}
+
+fn first_of(a: Option<str>, b: Option<str>) -> Option<str> { if a is .Some(_) { a.clone() } else { b.clone() } }
+
+/// Writes the drop down and takes the tables from the readers. Returns what the answer of the delete says when some are still there.
+priv fn begin_case(mut c: Case) -> Option<str> needs { sql.Db, storage.Storage, std.Log, std.sys.Random } {
     // Also when it fails: this says that the delete came so far.
     c.id = "none"
-    let id = iceberg.new_uuid() catch { e => { c.why = e.text(); return true } }
+    let id = iceberg.new_uuid() catch { e => { c.why = e.text(); return .Some(STILL_THERE.clone()) } }
     let b = iceberg.begin_drop(c.space, c.seen.clone(), id)
     c.id = id
     c.durable = b.durable
+    for t in b.tables { std.Log.info("An exported Iceberg table was dropped with its database", [.Str("database", c.database), .Str("table", t)]) }
     c.why = std.text.join(b.problems, "; ")
-    if b.durable && !b.problems.is_empty() { std.Log.warn(if b.found { "An Iceberg table of a database that is deleted can still be found; the server tries again" } else { "The Iceberg tables of a database that is deleted are dropped, with problems" }, [.Str("database", c.database), .Str("problems", c.why)]) }
-    b.found
+    if b.durable && !b.problems.is_empty() { std.Log.warn(if b.found { "An Iceberg table of a database that is deleted can still be found; the server tries again" } else if b.tables.is_empty() { "Iceberg tables with the name of a database that is deleted stay" } else { "The Iceberg tables of a database that is deleted are dropped, with problems" }, [.Str("database", c.database), .Str("problems", c.why)]) }
+    if b.found { .Some(STILL_THERE.clone()) } else if !b.kept.is_empty() { .Some(KEPT.clone()) } else { .None }
 }
 
 /// True when nobody can find a table of the drop any more, so that passes may run again.
