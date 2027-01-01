@@ -1,0 +1,184 @@
+namespace backup
+
+/// Notes what is asked of continuous queries. `left`: how often a run has ended between the publishing and the pause without storing its rows.
+struct Asked { calls: Vec<str>, left: i64, paused: bool = false }
+
+layer Queries(ends: bool, move asked: std.sync.Shared<std.sync.Mutex<Asked>>): QueryRuns needs { compaction.FileLocks, storage.Storage } {
+    fn pause(_limit: std.time.Duration) -> bool {
+        let held = is_held()
+        // The run that goes on has stored its rows then.
+        let _ = try storage.Storage.delete(.Hot, RUNNING)
+        asked.with_mutex { mut a => { assert !a.paused && !held; a.calls.push("pause"); a.paused = ends } }
+        ends
+    }
+    fn resume() {
+        let held = is_held()
+        asked.with_mutex { mut a => { assert a.paused && !held; a.calls.push("resume"); a.paused = false } }
+    }
+    fn ahead(databases: Vec<str>, _at: std.time.Timestamp) -> Vec<str> { asked.with_mutex { mut a => a.calls.push("ahead $databases") }; ["q"] }
+}
+
+const RUNNING: str = "_continuous_queries/s/cpu/1.parquet"
+
+/// As in lifecycle, nothing can be published while the queries are paused.
+layer Noted(move asked: std.sync.Shared<std.sync.Mutex<Asked>>): UnpublishedRuns {
+    fn any(databases: Vec<str>) -> bool fails { sql.Error } { asked.with_mutex { mut a => { assert a.paused && databases == ["s"]; a.left -= 1; a.left >= 0 } } }
+    fn publish(databases: Vec<str>, _end: u64) -> str { asked.with_mutex { mut a => { assert !a.paused && databases == ["s"]; a.calls.push("publish") } }; "" }
+}
+
+test "continuous queries stand still while files are exchanged, and have stored what they counted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, duckdb.Native } {
+        let one = "publish pause"
+        let late = "the runs of continuous queries did not end in time"
+        for (what, left, want) in [
+            ("it ends", 0i64, "+2 -2 ~0 =0: $one resume"), ("one runs", 0, "+2 -2 ~0 =0: $one resume"), ("one has ended in between", 1, "+2 -2 ~0 =0: $one resume $one resume"),
+            ("one cannot store its rows", 99, "a continuous query has rows for these databases that are not stored there yet"), ("one goes on", 0, "$late: $one $one $one"),
+            ("a write that does not end", 0, "the last rows of the database s could not be stored"), ("a disk that fails for ever", 0, "restart: $RESTART"),
+        ] {
+            let tmp = std.test.TempDir.with_prefix("arc-restore-")?
+            defer tmp.close() ?? ()
+            let dir = tmp.path().clone()
+            let db = duckdb.open()?
+            defer duckdb.close(db)
+            seed(db, dir)?
+            let asked = std.sync.Shared.new_mutex<Asked>(Asked { calls: [], left })
+            defer asked.release_mutex()
+            provide { BrokenExchange(what.contains("disk")) } { provide {
+                storage.Storage.Local(two_stores(dir)), compaction.FileLocks.Live(""), compaction.OpenJobs.Live, compaction.Readers.Live(std.time.seconds(5)), Operations.Live, Exports.Off,
+                ingest.FlushStore.Hot, ingest.Schemas.Live(true), ingest.FlushEvents.Ignore, storage.NameTime.Live, wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}),
+            } { provide { Queries(what != "one goes on", asked.share()), Noted(asked.share()) } {
+                compaction.OpenJobs.let_queries_read()
+                if what == "one runs" { storage.Storage.write(.Hot, RUNNING, [1u8])? }
+                let stuck = what.starts_with("a write")
+                if stuck { ingest.Buffer.enter("s", 1)? }
+                let got = "${restore_mode(db, .Replace)}: ${asked.with_mutex({ mut a => std.text.join(a.calls, " ") })}"
+                if stuck { ingest.Buffer.leave("s", 1) }
+                assert "$what: $got"[0..std.num.min("$what: $got".len(), "$what: $want".len())] == "$what: $want"
+                // They stay paused only when the files are not sure.
+                assert asked.with_mutex({ mut a => a.paused }) == what.contains("disk")
+                if what.contains("disk") {
+                    // A second one says the same and lets nobody go on.
+                    assert restore_mode(db, .Merge) == "restart: $UNENDED" && asked.with_mutex({ mut a => a.paused && a.calls.len() == 2 })
+                }
+            } } }
+        }
+    }
+}
+
+/// Runs the job that a request has made, on the files that `seed` has laid out, and says how it ended.
+fn run_job(w: RestoreWanted, s: Settings) -> str
+    needs { storage.Storage, duckdb.Native, compaction.OpenJobs, compaction.FileLocks, compaction.Readers, ingest.Buffer, ingest.Schemas, wal.Wal, UnpublishedRuns, QueryRuns, Exports, Operations, Room, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.tasks.Tasks }
+{
+    assert Operations.start(.Restore(w.clone()), Progress { operation: "restore", backup_id: w.id.clone(), mode: mode_name(w.mode), started_at: "then" }) is .None
+    let _ = Operations.next_job()
+    run_restore(w, s, short_waits())
+    let .Some(p) = Operations.progress() else { return "no progress" }
+    assert Operations.take("next") is .None && p.started_at == "then" && !p.completed_at.is_empty()
+    Operations.free()
+    let state = if p.state == .Completed { "Completed" } else { "Failed" }
+    "$state ${p.mode} ${p.processed_files}/${p.total_files} ${p.processed_bytes == p.total_bytes} ${p.error}"
+}
+
+test "a job restores what the request asked for, or says why it does not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, duckdb.Native } {
+        let tmp = std.test.TempDir.with_prefix("arc-restore-")?
+        defer tmp.close() ?? ()
+        let dir = tmp.path().clone()
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        seed(db, dir)?
+        let asked = std.sync.Shared.new_mutex<Asked>(Asked { calls: [], left: 0 })
+        defer asked.release_mutex()
+        provide {
+            storage.Storage.Local(two_stores(dir)), compaction.FileLocks.Live(""), compaction.OpenJobs.Live, compaction.Readers.Live(std.time.seconds(5)), Operations.Live, Exports.Off, Room.Unknown,
+            ingest.FlushStore.Hot, ingest.Schemas.Live(true), ingest.FlushEvents.Ignore, storage.NameTime.Live, wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}),
+        } { provide { Queries(true, asked.share()), Noted(asked.share()) } {
+            compaction.OpenJobs.let_queries_read()
+            let log = "$dir/wal"
+            std.sys.Fs.make_dir_all(log)?
+            std.sys.Fs.write("$log/a.wal.failed", [1u8])?
+            let s = Settings { instance_id: "me", operation_timeout: std.time.seconds(60), wal_directory: log.clone() }
+            let text = std.text.from_utf8_lossy(storage.Storage.read(STORE, "$RID/manifest.json")?.view_of())
+            let before = tree_of(.Hot)?
+            let w = RestoreWanted { id: RID, mode: .Replace }
+            let unknown = "backup-20240101-000000-01234567"
+            assert run_job(RestoreWanted { id: unknown.clone(), ..w.clone() }, s) == "Failed replace 0/0 true backup not found: $unknown"
+            // The manifest came after the request was answered.
+            put_part("manifest.json", text.replace("{\"backup_id\"", "{\"has_metadata\":true,\"has_config\":true,\"backup_id\""))?
+            assert run_job(RestoreWanted { metadata: true, ..w.clone() }, s).ends_with(NO_METADATA_YET) && run_job(RestoreWanted { config: true, ..w.clone() }, s).ends_with(NO_CONFIG_YET)
+            assert run_job(RestoreWanted { data: false, ..w.clone() }, s) == "Completed replace 0/0 true "
+            put_part("manifest.json", "{")?
+            assert run_job(w, s).contains("the manifest of the backup cannot be read")
+            put_part("manifest.json", text.replace("{\"backup_id\"", "{\"created_at\":\"2026-03-01T12:00:00Z\",\"backup_id\""))?
+            std.sys.Fs.write("$log/b.wal", [1u8])?
+            assert run_job(w, s).contains("the write-ahead log is off, and its directory $log still has 1 files")
+            assert tree_of(.Hot)? == before && asked.with_mutex({ mut a => a.calls.is_empty() })
+            // While it is on, its files are of this server.
+            assert run_job(w, Settings { wal_on: true, ..s.clone() }).starts_with("Completed replace ")
+            assert rows_of(db, "s/cpu")? == "0 1 2 3" && asked.with_mutex({ mut a => std.text.join(a.calls, " ") }) == "publish pause resume ahead [s]"
+            let .Some(p) = Operations.progress() else { assert false; return }
+            assert p.total_files > 0 && p.processed_files == p.total_files
+        } }
+    }
+}
+
+test "the times of files in the backup can be read although DuckDB is locked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, duckdb.Native } {
+        let tmp = std.test.TempDir.with_prefix("arc-restore-")?
+        defer tmp.close() ?? ()
+        let dir = tmp.path().clone()
+        let free = duckdb.open()?
+        defer duckdb.close(free)
+        write_rows(free, "$dir/b/$RID/data/$F", 0, 1)?
+        write_rows(free, "$dir/data/$F", 0, 1)?
+        write_rows(free, "$dir/secret.parquet", 0, 1)?
+        provide { storage.Storage.Local(two_stores(dir)) } {
+            let db = open_reader()?
+            defer duckdb.close(db)
+            assert file_times(db, STORE, "$RID/data/$F") is .Between(_, _) && file_times(db, .Hot, F) is .Between(_, _)
+            assert (try duckdb.scalar_text(db, "SELECT count(*) FROM read_parquet('$dir/secret.parquet')")) is .Err(_)
+            assert (try duckdb.scalar_text(db, "SET threads = 2")) is .Err(_)
+        }
+    }
+}
+
+/// The first `calm` questions find no table with files in cold storage.
+layer SomeCold(calm: i64, known: bool, move asked: std.sync.Shared<std.sync.Atomic<i64>>): compaction.OpenJobs needs { compaction.OpenJobs, compaction.FileLocks } {
+    fn tables_elsewhere() -> Vec<str> fails { compaction.Busy } {
+        if asked.with({ a => a.fetch_add(1, .SeqCst) }) < calm { return [] }
+        if !known { fail compaction.Busy { prefix: "", reason: "the disk is broken" } }
+        // Under the hold, with everything closed, so that no move can begin any more.
+        assert calm == 0 || is_held() && compaction.OpenJobs.view("s/cpu/").refuse is .Some(_)
+        // Not one of the restored databases.
+        ["x/b/", "x/a/"]
+    }
+    ..
+}
+
+test "nothing is restored beside files in cold storage" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, duckdb.Native } {
+        for mode in [Mode.Merge, Mode.Append, Mode.Replace] {
+            for (calm, known, want) in [(0i64, true, "$COLD_FILES: x/a and 1 more."), (1, true, "$COLD_FILES: x/a and 1 more."), (0, false, "$COLD_UNKNOWN: the disk is broken"), (1, false, "$COLD_UNKNOWN: the disk is broken")] {
+                let tmp = std.test.TempDir.with_prefix("arc-restore-")?
+                defer tmp.close() ?? ()
+                let dir = tmp.path().clone()
+                let db = duckdb.open()?
+                defer duckdb.close(db)
+                write_rows(db, "$dir/b/$RID/data/$F", 0, 1)?
+                write_rows(db, "$dir/data/s/cpu/2026/03/01/10/n.parquet", 7, 8)?
+                let asked = std.sync.Shared.new_atomic<i64>(0)
+                defer asked.release_atomic()
+                provide {
+                    storage.Storage.Local(two_stores(dir)), compaction.FileLocks.Live(""), compaction.OpenJobs.Live, compaction.Readers.Live(std.time.seconds(5)), UnpublishedRuns.None, QueryRuns.Off, Operations.Live, Exports.Off,
+                    ingest.FlushStore.Hot, ingest.Schemas.Live(true), ingest.FlushEvents.Ignore, storage.NameTime.Live, wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}),
+                } { provide { SomeCold(calm, known, asked.share()) } {
+                    finish_backup()?
+                    compaction.OpenJobs.let_queries_read()
+                    let before = tree_of(.Hot)?
+                    assert restore_mode(db, mode).starts_with(want) && asked.with({ a => a.load(.SeqCst) }) == calm + 1
+                    assert tree_of(.Hot)? == before && nothing_is_left()
+                } }
+            }
+        }
+    }
+}

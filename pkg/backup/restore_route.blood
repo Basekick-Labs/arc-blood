@@ -1,0 +1,80 @@
+/// The request that starts a restore. Go Arc: `RestoreBackup` in `internal/api/backup_routes.go`.
+namespace backup
+
+/// What a request asks to restore.
+pub struct RestoreWanted {
+    pub id: str
+    pub mode: Mode
+    pub data: bool = true
+    /// What the request asked for. The backup may have been without a manifest then, and have one now.
+    pub metadata: bool = false
+    pub config: bool = false
+}
+
+const NO_METADATA_YET: str = "Nothing restored: the backup contains arc.db, and this port of Arc cannot restore that yet. Send \"restore_metadata\": false to restore the data only"
+const NO_CONFIG_YET: str = "Nothing restored: the backup contains the configuration file, and this port of Arc cannot restore that yet. Send \"restore_config\": false"
+
+fn mode_name(m: Mode) -> str { match m { .Merge => "merge", .Append => "append", .Replace => "replace" } }
+
+/// Like Go Arc's, and `append`, which only this port has.
+fn mode_of(text: str) -> Option<Mode> {
+    match text.trim().lower() {
+        "" | "merge" => .Some(.Merge)
+        "append" => .Some(.Append)
+        "replace" => .Some(.Replace)
+        _ => .None
+    }
+}
+
+/// Checks in the order of Go Arc. A backup that is not there is accepted, and the restore fails.
+fn answer_restore(content_type: str, body: [u8], s: Settings) -> server.Response needs { storage.Storage, Operations, std.Log, std.sys.Clock, std.sys.Fs } {
+    let fields = [
+        gocompat.BodyField { name: "backup_id", go_name: "BackupID", kind: .Str },
+        gocompat.BodyField { name: "restore_data", go_name: "RestoreData", kind: .Bool, form: .Pointer },
+        gocompat.BodyField { name: "restore_metadata", go_name: "RestoreMetadata", kind: .Bool, form: .Pointer },
+        gocompat.BodyField { name: "restore_config", go_name: "RestoreConfig", kind: .Bool, form: .Pointer },
+        gocompat.BodyField { name: "confirm", go_name: "Confirm", kind: .Bool },
+        gocompat.BodyField { name: "mode", go_name: "Mode", kind: .Str },
+    ]
+    let .Ok(sent) = try gocompat.parse_body(content_type, body, "api.RestoreRequest", fields) else { return server.Response.error(400, "Invalid request body") }
+    let id = sent.str("backup_id") ?? ""
+    if !is_backup_id(id) { return server.Response.error(400, "Invalid or missing backup_id") }
+    if !(sent.bool("confirm") ?? false) { return server.Response.error(400, "Restore is a destructive operation. Set confirm: true to proceed.") }
+    let asked = sent.str("mode") ?? ""
+    let .Some(mode) = mode_of(asked) else {
+        return server.Response.error(400, "invalid restore mode ${gocompat.quote(asked)}: use \"merge\" (adds what is missing, the default), \"append\" (the same, also when rows could be there twice) or \"replace\" (each restored database is afterwards as in the backup)")
+    }
+    let (data, metadata, config) = (sent.bool("restore_data") ?? true, sent.bool("restore_metadata") ?? true, sent.bool("restore_config") ?? false)
+    if config && s.platform_token {
+        return server.Response.error(403, "restore_config is not available while auth.platform_token is set: the configuration is managed by the platform; restore data and metadata only (restore_config: false)")
+    }
+    let found = read_manifest(id) catch { e => {
+        std.Log.error("Could not read the backup manifest before the restore", [.Str("backup_id", id), .Str("error", e.text)])
+        return unavailable("could not read backup $id before the restore: the backup destination is unreachable or unreadable; retry, or check the destination configuration", true)
+    } }
+    let staged = metadata && (if found is .Some(m) { m.flag("has_metadata") } else { true })
+    let configured = config && (if found is .Some(m) { m.flag("has_config") } else { true })
+    if found is .Some(_) {
+        if staged { return server.Response.error(501, NO_METADATA_YET) }
+        if configured { return server.Response.error(501, NO_CONFIG_YET) }
+    }
+    if found is .Some(m) && mode == .Replace {
+        let held = m.list("databases").map { d => d.text("name") }
+        let missing = [gocompat.quote(d) for d in m.texts("scope") if !held.contains(d)]
+        if !missing.is_empty() {
+            let noun = if missing.len() > 1 { "databases" } else { "database" }
+            return server.Response.error(400, "mode replace is refused: the backup holds no data files for $noun ${std.text.join(missing, ", ")}, so replace would only remove its current files and restore nothing; use mode merge, or take the backup again once the database has files")
+        }
+    }
+    let scope: Vec<str> = if found is .Some(m) { m.texts("scope") } else { [] }
+    let p = Progress { operation: "restore", backup_id: id.clone(), scope, mode: mode_name(mode), started_at: local_now() }
+    if Operations.start(.Restore(RestoreWanted { id: id.clone(), mode, data, metadata, config }), p) is .Some(held) { return conflict(held) }
+    answer_status(202) { mut w =>
+        w.key("backup_id"); w.str(id)
+        w.key("message"); w.str("Restore started")
+        w.key("mode"); w.str(mode_name(mode))
+        if staged || configured { w.key("restart_required"); w.bool(true) }
+        if staged { w.key("staged"); w.bool(true) }
+        w.key("status"); w.str("running")
+    }
+}
