@@ -36,7 +36,7 @@ It rewrites the parts between the markers, and puts the full lists into `target/
 | 22 | **Parquet**: pages of version 2, page index, no statistics | version 1 is written, and the start says so when one of them is set. Readers do not notice | nobody: needs Blood's `parquet` |
 | 23 | **Imports at the same time**: `ingest.import_write_concurrency` = 0, the default | one import at a time. Go Arc takes the number from memory and cores. The start says so. Large uploads that have no room beside the others wait before they are read, which Go Arc doesn't do: over slow lines, with a raised `server.read_timeout`, they may come in one after the other, and some get a 503 | imports: memory of one import first, then the default |
 | 24 | **Results with UNION** | 501 that says to cast it | nobody |
-| 25 | **Memory for queries** when `database.memory_limit` isn't set | as Go Arc from 7.5 GiB of memory up. Below that less than the four fifths of Go Arc, so that imports beside heavy queries don't end the server: 2.5 GiB of 4, 0.8 GiB of 2. The start says how much | on purpose |
+| 25 | **Memory for queries** when `database.memory_limit` isn't set | as Go Arc from 7.5 GiB of memory up. Below that less than the four fifths of Go Arc, to leave room for imports and writes, which ended the server at 4 GB beside heavy queries: 2.5 GiB of 4, 0.8 GiB of 2. The start says how much | on purpose |
 
 Smaller ones. Nobody is at them:
 

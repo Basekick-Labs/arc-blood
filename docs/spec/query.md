@@ -208,7 +208,7 @@ Epoch = current hour, plus start and end hour for `now()` queries. Ingest and co
 (created 0700), TimeZone='UTC', parquet_metadata_cache=true, enable_external_file_cache, preserve_insertion_order; object-store extensions and secrets; optional `spatial` (the only allowed name);
 GeoParquet conversion off; ca_cert_file; then lockdown (sandbox.go:47): autoload/autoinstall off, `allowed_directories` (each with a trailing slash), `enable_external_access=false`, read back, and **fail startup if not applied**.
 
-**Without `database.memory_limit` [diff].** Go Arc leaves it to DuckDB, which takes four fifths of the memory of the machine or container for queries. The port does the same from 7.5 GiB up. Below that queries get the memory less 1.5 GiB, and two fifths of it at least: 2.5 GiB of 4, 0.8 GiB of 2. The rest of the server needs about that much beside them, and with four fifths for queries the system ended it at 4 GB when CSV imports ran beside heavy queries. With less memory a query writes more of its work to `database.temp_directory`, and one that can't is refused for lack of memory. A value that is set is used as it is, less the part for Parquet imports (arc_import.md). The start logs the amount and the reason.
+**Without `database.memory_limit` [diff].** Go Arc leaves it to DuckDB, which takes four fifths of the memory of the machine or container for queries. The port does the same from 7.5 GiB up. Below that queries get the memory less 1.5 GiB, and two fifths of it at least: 2.5 GiB of 4, 0.8 GiB of 2. With four fifths for queries the system ended the server at 4 GB when CSV imports ran beside heavy queries, because the rest of it needed more than was left. With less memory a query writes more of its work to `database.temp_directory`, and one that can't is refused for lack of memory. A value that is set is used as it is, less the part for Parquet imports (arc_import.md). Parquet imports and compaction jobs keep the memory they have with DuckDB's default. What is taken from the limit of the queries shrinks with it: a rewrite for a delete gets half of it, 256 MiB at least. The start logs the amount and the reason.
 
 **Execution is materialised**, not streaming: prepare → pending → execute → fetch chunk (duckdb-go `statement.go:778`). So `error('boom')` at row 900,000 is a clean 400 on JSON and Arrow [O]. Keep this.
 
@@ -418,7 +418,7 @@ There is no comparison with a running Go Arc, because it needs a license.
 | Key | Default |
 |---|---|
 | database.max_connections | 2 × CPUs, clamped to 4..64 |
-| database.memory_limit / thread_count | "" / 0 (DuckDB decides). In the port queries get less than a limit that is set: a quarter, at most 512 MB, is for Parquet imports ([arc_import.md](arc_import.md), section 4) |
+| database.memory_limit / thread_count | "" / 0 (DuckDB decides; in the port queries get less below 7.5 GiB of memory, section 7). In the port queries get less than a limit that is set: a quarter, at most 512 MB, is for Parquet imports ([arc_import.md](arc_import.md), section 4) |
 | database.temp_directory / extensions | `./.tmp` / [] |
 | database.preserve_insertion_order | false |
 | database.external_file_cache | `auto` (on with a store on S3, off otherwise) |

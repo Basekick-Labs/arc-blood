@@ -48,7 +48,7 @@ Defaults: `internal/config/config.go:3070-3091` [R]. Env form `ARC_COMPACTION_<K
 - A bad cron expression is fatal at startup: `expected exactly 5 fields, found 1: [bad]` [O].
 
 In the port (`compaction_api.unit_settings`):
-- Detected memory is what DuckDB takes by itself for the server, which is 80% of the memory or of the container's limit. When DuckDB does not say, a job gets no limit of its own.
+- Detected memory is what DuckDB takes by itself for the server, which is 80% of the memory or of the container's limit. It stays that where queries get less because the memory is small ([query.md](query.md), section 7). When DuckDB does not say, a job gets no limit of its own.
 - `max_concurrent` above 64 becomes 64, with a warning.
 - The start fails with `Failed to load config: invalid compaction.<tier>_schedule: ...`, but only for a tier that is on.
 - `exclude_databases`: spaces around a name are cut, and empty and repeated ones dropped. A name that no database can have gives a warning.
