@@ -87,7 +87,7 @@ class Server:
         os.makedirs(self.dir, exist_ok=True); servers.append(self)
         C = 'ARC_TIERED_STORAGE_'
         self.env = {'PATH': '/usr/bin:/bin', 'HOME': self.dir, 'ARC_TELEMETRY_ENABLED': 'false', 'ARC_SERVER_HOST': '127.0.0.1', 'ARC_SERVER_PORT': str(self.port), 'ARC_AUTH_ENABLED': 'false', 'ARC_DATABASE_THREAD_COUNT': '4',
-            'ARC_STORAGE_LOCAL_PATH': self.dir + '/data', 'ARC_AUTH_DB_PATH': self.dir + '/arc.db', 'ARC_LICENSE_FILE_PATH': root + '/license.json', 'ARC_COMPACTION_DAILY_MIN_FILES': '2', DECIMALS: 'types:v=18,4',
+            'ARC_STORAGE_LOCAL_PATH': self.dir + '/data', 'ARC_AUTH_DB_PATH': self.dir + '/arc.db', 'ARC_LICENSE_FILE_PATH': root + '/license.json', 'ARC_COMPACTION_DAILY_MIN_FILES': '2', 'ARC_DELETE_ENABLED': 'true', DECIMALS: 'types:v=18,4',
             C + 'ENABLED': 'true', C + 'MIGRATION_BATCH_SIZE': '2', C + 'MIGRATION_MAX_CONCURRENT': '2', C + 'COLD_ENABLED': 'true', C + 'COLD_S3_BUCKET': BUCKET, C + 'COLD_S3_PREFIX': PREFIX,
             C + 'COLD_S3_ENDPOINT': 'http://127.0.0.1:%d' % proxy.port, C + 'COLD_S3_PATH_STYLE': 'true', C + 'COLD_S3_ACCESS_KEY': s3.KEY, C + 'COLD_S3_SECRET_KEY': s3.SECRET}
     def end(self):
@@ -307,7 +307,7 @@ def stops(a):
 def raw(server, table): status, text = server.ask('POST', '/api/v1/query', json.dumps({'sql': 'SELECT count(*), sum(v)::BIGINT FROM m.%s' % table}), {'content-type': 'application/json'}); return status, text[:200]
 def overlaps(a):
     """Without the lock of the directory the second one goes by the lists from before: rows are missing when it answers, and the rows of a file are there
-    twice when it merges the hot copy of one that is in cold storage already."""
+    twice when it writes the hot copy of one again that is in cold storage already."""
     def second(table, at):
         """The first server waits at its first change of the store, which comes before each entry in a list, until the second one has begun."""
         held, go = threading.Event(), threading.Event()
@@ -323,20 +323,15 @@ def overlaps(a):
         until('the second server', begun); go.set(); return b, t
     if os.environ.get('ONLY') == '2': return overlap2(a, second)
     b, t = second('two1', None); t.join(100); until('the moves', lambda: a.migrate()[0] == 200 and not a.hot()); proxy.plan = None; a.stop(); b.wait(); time.sleep(1)
-    print('WITHOUT THE LOCK, two1: [rows, sum] =', raw(b, 'two1'), 'wanted', GOOD, flush=True); b.stop(); b.start(); time.sleep(2); print('WITHOUT THE LOCK, two1 after another start:', raw(b, 'two1'), 'wanted', GOOD, flush=True); return b
+    print('WITHOUT THE LOCK, two1:', raw(b, 'two1'), 'wanted', GOOD, flush=True); return b
 def overlap2(a, second):
     # The switch is done when the copy of the list goes out, and all hot copies are still there.
     def dies(line):
         if line.startswith('PUT ') and '_arc_tiering/files/' in line and 'two2' in line: a.live.kill(); return 'drop'
         return 'pass'
     b, t = second('two2', dies); t.join(100); a.live.wait(30); proxy.plan = None; b.wait(); until('an answer', lambda: isinstance(b.count('two2'), list))
-    # Two new files of a day are enough to merge its hot files again, and that would take the copy of the moved one with them.
-    for i in range(2):
-        status, text = b.ask('POST', '/api/v1/write/line-protocol', 'two2 v=100i %d\n' % ((DAY0 + 7 + i) * 10**9), {'x-arc-database': 'm'}); assert status == 204, text
-        assert b.ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200
-    for tier in ('hourly', 'daily'): status, text = b.ask('POST', '/api/v1/compaction/trigger?tier=%s&wait=60s' % tier); assert status == 200, text
-    want = [GOOD[0] + 2, GOOD[1] + 200]; print('WITHOUT THE LOCK, two2: merged:', '"Compacted files"' in b.said(), '[rows, sum] =', raw(b, 'two2'), 'wanted', want, flush=True)
-    b.stop(); b.start(); time.sleep(3); print('WITHOUT THE LOCK, two2 after another start:', raw(b, 'two2'), 'wanted', want, flush=True); return b
+    # The file with this row is in cold storage already, with other rows, so the row stays. Who doesn't know that writes its hot copy again.
+    status, text = b.ask('POST', '/api/v1/delete', json.dumps({'database': 'm', 'measurement': 'two2', 'where': 'v = 1', 'confirm': True}), {'content-type': 'application/json'}); print('WITHOUT THE LOCK, two2, the delete:', status, text[:300], raw(b, 'two2'), 'wanted 207 and', GOOD, flush=True); b.stop(); b.start(); time.sleep(3); print('WITHOUT THE LOCK, two2 after another start:', raw(b, 'two2'), 'wanted', GOOD, flush=True); return b
     print('ok: a second server on the same directory waits for the first one, and knows what it has moved', flush=True); return b
 
 def finds(server): status, text = server.ask('POST', '/api/v1/tiering/reconcile', '{"find_lost_files":true}'); assert status == 200, text; return json.loads(text)
