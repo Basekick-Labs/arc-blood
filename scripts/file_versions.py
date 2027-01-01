@@ -134,15 +134,16 @@ def ahead():
     put(small[3], rows(500)); assert query(TOTAL)[1] == [[1538, 21]] and set(asked('/s')) <= {'HEAD', 'GET'} and not [p for _, p, duck in proxy.seen if duck and '/s' in p and 's03' not in p]
     assert store.call('DELETE', '/versions/' + small[3])[0] == 204; assert query(TOTAL)[1] == [[1038, 20]]
     put(small[3], rows(2)); assert query(TOTAL)[1] == [[1040, 21]]
-    # Files that come one at a time are read in parts, and never count as new ones later.
+    # Files that come one at a time are read in parts. With the one that came back the seventh makes eight: those are read ahead, and only the new one is asked for.
     for i in range(12):
-        put(place + 'z%02d.parquet' % i, rows(3)); assert query(TOTAL)[1] == [[1040 + 3 * (i + 1), 22 + i]]; n = asked('/z'); assert n['HEAD'] == 1 and sum(n.values()) <= 3, (i, n)
+        put(place + 'z%02d.parquet' % i, rows(3)); assert query(TOTAL)[1] == [[1040 + 3 * (i + 1), 22 + i]]; n = asked('/z'); assert n == {'GET': 1} if i == 6 else n['HEAD'] == 1 and sum(n.values()) <= 3, (i, n)
+    assert query('SELECT max(t), sum(i) FROM k.a WHERE v = 3')[1] == [['x0', 0]] and not [p for _, p, duck in proxy.seen if duck and re.search('/z0[0-6]', p)], proxy.seen
     for i in range(12): assert store.call('DELETE', '/versions/' + place + 'z%02d.parquet' % i)[0] == 204
 
     def fresh(v):
         for k in small: put(k, rows(v))
     # One goes before the extra read comes to it: the query begins again without it.
-    fresh(3); once(small[5]); assert query(TOTAL, starts=2)[1] == [[1057, 20]] and proxy.before is None; put(small[5], rows(3))
+    fresh(3); once(small[5]); assert query(TOTAL)[1] == [[1057, 20]] and proxy.before is None; put(small[5], rows(3))
     # Another goes, or is replaced, after the extra read: the answer is that of the files as they were listed.
     for what in (lambda: store.call('DELETE', '/versions/' + small[6]), lambda: store.call('PUT', '/versions/' + small[6], rows(77))):
         fresh(4); assert query('SELECT 1 AS x')[1] == [[1]]
@@ -151,16 +152,19 @@ def ahead():
         put(place + 'large.parquet', rows(1000, 1, ", KV_METADATA {x: '%s'}" % ('%016x' % time.monotonic_ns() * 75_000)))
         proxy.before = before; assert query(TOTAL)[1] == [[1080, 21]] and proxy.before is None; fresh(5); assert query(TOTAL)[1] == [[1100, 21]]
     # A store that refuses one of them: as without the extra read, the query fails, and the next one works.
+    def sent(): return sum(1 for m, p, duck in proxy.seen if duck and '/s07.parquet' in p)
     for n, status in enumerate((403, 404, 500, 'close'), 6):
-        fresh(n); once('/s07.parquet', status); t = time.monotonic(); text = query(TOTAL, None, 3 if status == 404 else 1); t = time.monotonic() - t; proxy.before = None
-        print('the store says %s: %.1f s %s' % (status, t, text[:200])); assert not re.search(r'127\.0\.0\.1|localhost|%d|versions/' % proxy.port, text), text
-        # It was not asked twice: what was claimed is free again, so the next query reads ahead.
-        assert query(TOTAL)[1] == [[1000 + 20 * n, 21]]
+        fresh(n); once('/s07.parquet', status); t = time.monotonic(); text = query(TOTAL, None); n7 = sent(); t = time.monotonic() - t; proxy.before = None
+        print('the store says %s: %.1f s, asked %d times, %s' % (status, t, n7, text[:200])); assert not re.search(r'127\.0\.0\.1|localhost|%d|versions/' % proxy.port, text), text
+        # DuckDB itself asks four times after some errors, and a query begins three times when a file is gone. It did not go on to ask in parts.
+        assert n7 == {403: 1, 404: 3, 500: 4, 'close': 4}[status] and not asked('/s')['HEAD'], proxy.seen
+        # What was claimed is free again, so the next query reads ahead: no file is asked for in parts.
+        assert query(TOTAL)[1] == [[1000 + 20 * n, 21]] and not asked('/s')['HEAD'], proxy.seen
     # A damaged column that the query does not need: it works, and the extra read is not tried again.
-    def damaged(): 
-        body = bytearray(parquet("SELECT to_timestamp(%d)::TIMESTAMPTZ AS time, 1::DOUBLE AS v, 'text ' || (i * 7919 %% 1000) AS t, i::BIGINT AS i FROM range(5000) r(i)" % sec)); at = body.index(b'text '); body[at + 20:at + 420] = b'\xff' * 400; return bytes(body)
-    fresh(1); put(small[8], damaged()); wrong = query('SELECT count(DISTINCT t) FROM k.a', None); print('a damaged column that is needed:', wrong[:160])
-    fresh(2); put(small[8], damaged()); assert query(TOTAL)[1] == [[1000 + 19 * 2 + 5000, 5020]]; assert query(TOTAL)[1:] == ([[6038, 5020]], 0)
+    def damaged(v):
+        body = bytearray(parquet("SELECT to_timestamp(%d)::TIMESTAMPTZ AS time, %d::DOUBLE AS v, 'text ' || (i * 7919 %% 1000) AS t, i::BIGINT AS i FROM range(5000) r(i)" % (sec, v))); at = body.index(b'text '); body[at + 20:at + 420] = b'\xff' * 400; return bytes(body)
+    fresh(1); put(small[8], damaged(2)); wrong = query('SELECT count(DISTINCT t) FROM k.a', None); print('a damaged column that is needed:', wrong[:160])
+    fresh(2); put(small[8], damaged(1)); assert query(TOTAL)[1] == [[1000 + 19 * 2 + 5000, 5020]]; assert query(TOTAL)[1:] == ([[6038, 5020]], 0)
     # A subquery with GROUP BY below a LIMIT, a join without names, a statement that is only explained.
     fresh(3); assert query('SELECT * FROM (SELECT time, sum(v) AS s FROM k.a GROUP BY time) LIMIT 10')[1][0][1] == 1060
     fresh(4); assert query('SELECT count(*) FROM (SELECT DISTINCT i, t FROM k.a) x NATURAL JOIN k.a')[1] == [[21]]
@@ -169,11 +173,11 @@ def ahead():
     fresh(6); got = []; proxy.seen.clear()
     def one(): got.append(ask('POST', '/api/v1/query', json.dumps({'sql': TOTAL}), {'content-type': 'application/json'}))
     all_ = [threading.Thread(target=one) for _ in range(8)]; [x.start() for x in all_]; [x.join() for x in all_]
-    assert [(s, json.loads(t)['data']) for s, t in got] == [(200, [[1120, 21]])] * 8, got; print('8 at once: ', dict(asked('/s')))
+    assert [(s, json.loads(t)['data']) for s, t in got] == [(200, [[1120, 21]])] * 8, got; n = asked('/s'); print('8 at once: ', dict(n)); assert n['GET'] >= N
     # DuckDB has dropped them from memory for other files, and the server does not know: the same answer, with requests.
     for i in range(4): put('p/k/b/2023/11/14/22/b%d.parquet' % i, parquet('SELECT to_timestamp(%d)::TIMESTAMPTZ AS time, random() AS v, random() AS w FROM range(3000000)' % sec))
     for _ in range(3): query('SELECT sum(v), sum(w) FROM k.b')
-    assert query(TOTAL)[1] == [[1120, 21]]; print('after 180 MB of other files with 128 MB of memory:', dict(asked('/s')))
+    assert query(TOTAL)[1] == [[1120, 21]]; n = asked('/s'); print('after 180 MB of other files with 128 MB of memory:', dict(n)); assert n['HEAD'], n
 if AHEAD:
     ahead(); live.send_signal(signal.SIGTERM); assert live.wait(60) == 0
     log = open(d + '/log', errors='replace').read(); assert 's3_requester_pays' not in log and log.count('Small files could not be read ahead') == 2, log[-3000:]
