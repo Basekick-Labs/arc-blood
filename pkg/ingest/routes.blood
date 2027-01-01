@@ -72,7 +72,7 @@ priv fn flush_for(req: server.Request) needs { Buffer, std.tasks.Tasks } fails {
 }
 
 /// `max_payload` is `server.max_payload_size` in bytes.
-pub layer LineProtocol.Live(max_payload: u64): LineProtocol needs { Buffer, WriteRoom, WriteStop, Schemas, WriteCheck, arc_metrics.Metrics, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
+pub layer LineProtocol.Live(max_payload: u64): LineProtocol needs { Buffer, WriteRoom, WriteStop, Waiting, Schemas, WriteCheck, arc_metrics.Metrics, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
     let counters: std.sync.Shared<std.sync.Mutex<Counters>> = new_counters()
     defer end_counters(move counters)
 
@@ -81,7 +81,8 @@ pub layer LineProtocol.Live(max_payload: u64): LineProtocol needs { Buffer, Writ
             WRITE_V1 | WRITE_V2 | WRITE_NATIVE => {
                 let room = WriteRoom.open()
                 defer WriteRoom.close(room)
-                let r = write_request(req, room, body_cap(max_payload))
+                let turn = Turn.none()
+                let r = write_request(req, room, body_cap(max_payload), mut turn)
                 counters.with_mutex { mut c =>
                     c.requests += 1
                     c.records += r.records
@@ -89,7 +90,7 @@ pub layer LineProtocol.Live(max_payload: u64): LineProtocol needs { Buffer, Writ
                     c.compressed += r.compressed
                     if r.status != 204 { c.errors += 1 }
                 }
-                answer(r.status, r.body, r.retry_after, r.refused)
+                Waiting.end(mut req, move turn, answer(r.status, r.body, r.retry_after, r.refused))
             }
             FLUSH => match move (try flush_for(req)) {
                 .Ok(_) => server.Response.json(200, r#"{"message":"All buffers flushed","status":"success"}"#),
@@ -130,19 +131,15 @@ priv fn no_room(w: Written, bytes: u64) -> Answer { Answer { status: w.status, b
 
 priv fn refuse(status: u16, message: str) -> Answer { Answer { status, body: error_json(message) } }
 
-const WAIT_ELSEWHERE: str = "x-arc-wait is supported only on /api/v1/write/msgpack and /api/v1/write/line-protocol; nothing was written"
-const WAIT_VALUE: str = "invalid x-arc-wait value: the only value is \"visible\"; nothing was written"
-const WAIT_OFF: str = "x-arc-wait is disabled. Set ingest.wait_visible_enabled=true in arc.toml to enable it; nothing was written"
-
 const PROTOCOL: str = "Line protocol"
 
 /// Checks in Go Arc's order (docs/spec/ingest.md, section 1); the first that fails answers.
-priv fn write_request(req: server.Request, room: u64, cap: u64) -> Answer needs { Buffer, WriteRoom, WriteStop, Schemas, WriteCheck, arc_metrics.Metrics, std.sys.Clock, std.sys.Random, std.Log } {
+priv fn write_request(req: server.Request, room: u64, cap: u64, mut turn: Turn) -> Answer needs { Buffer, WriteRoom, WriteStop, Waiting, Schemas, WriteCheck, arc_metrics.Metrics, std.sys.Clock, std.sys.Random, std.Log } {
     let native = req.route_id == WRITE_NATIVE
-    let wait = req.header("x-arc-wait") ?? ""
-    if !wait.is_empty() {
-        if !native { return refuse(400, WAIT_ELSEWHERE) }
-        return if std.text.ascii_lower_str(wait.trim()) == "visible" { refuse(403, WAIT_OFF) } else { refuse(400, WAIT_VALUE) }
+    if !native && !(req.header("x-arc-wait") ?? "").is_empty() { return refuse(400, WAIT_ELSEWHERE) }
+    match Waiting.begin(req) {
+        .Ok(asks) => { turn.asks = asks }
+        .Err(message) => return refuse(refused_wait(message), message)
     }
     let query = req.raw_query()
     let database = req.header("x-arc-database") ?? ""
@@ -180,8 +177,8 @@ priv fn write_request(req: server.Request, room: u64, cap: u64) -> Answer needs 
         return a
     }
     let a = match move decoded {
-        .Some(body) => write_body(req.caller, database, precision, body),
-        .None => write_body(req.caller, database, precision, raw),
+        .Some(body) => write_body(req.caller, database, precision, body, mut turn),
+        .None => write_body(req.caller, database, precision, raw, mut turn),
     }
     a.bytes = raw.len()
     if packed { a.compressed = raw.len() }
@@ -222,8 +219,8 @@ priv fn hex_digit(c: u8) -> Option<u8> {
     if low >= 'a' && low <= 'f' { .Some(low - 'a' + 10) } else { .None }
 }
 
-priv fn write_body(caller: server.Caller, database: str, precision: Precision, body: [u8]) -> Answer
-    needs { Buffer, WriteStop, Schemas, WriteCheck, arc_metrics.Metrics, std.sys.Clock, std.sys.Random, std.Log } {
+priv fn write_body(caller: server.Caller, database: str, precision: Precision, body: [u8], mut turn: Turn) -> Answer
+    needs { Buffer, WriteStop, Waiting, Schemas, WriteCheck, arc_metrics.Metrics, std.sys.Clock, std.sys.Random, std.Log } {
     if body.len() == 0 { return refuse(400, "Empty request body") }
     let key = match move (try std.crypto.SipKey.random()) { .Ok(k) => k, .Err(_) => return refuse(500, "Write failed: no random numbers") }
     let parsed = match move (try parse_with_decimals(body, precision, { => std.sys.Clock.wall().ns / 1000 }, key, { m, folded => if WriteCheck.may_write(caller, database, m) { Schemas.spelling(database, m, folded) } else { .None } }, Schemas.decimals())) {
@@ -242,12 +239,12 @@ priv fn write_body(caller: server.Caller, database: str, precision: Precision, b
     }
     let rows: u64 = 0
     for m in built { rows += m.batch.rows() }
-    let a = write_built(caller, database, move built, move drops, body.len())
+    let a = write_built(caller, database, move built, move drops, body.len(), mut turn)
     a.records = rows
     a
 }
 
-priv fn write_built(caller: server.Caller, database: str, move built: Vec<Built>, move drops: Vec<Drop>, bytes: u64) -> Answer needs { Buffer, WriteStop, Schemas, WriteCheck, arc_metrics.Metrics, std.Log } {
+priv fn write_built(caller: server.Caller, database: str, move built: Vec<Built>, move drops: Vec<Drop>, bytes: u64, mut turn: Turn) -> Answer needs { Buffer, WriteStop, Waiting, Schemas, WriteCheck, arc_metrics.Metrics, std.Log } {
     for m in built {
         if !WriteCheck.may_write(caller, database, m.measurement.text) {
             std.Log.warn("RBAC denied write access", [.Int("token_id", match caller { .Token { identity } => identity.id, _ => 0 }), .Str("database", database), .Str("measurement", m.measurement.text)])
@@ -263,7 +260,7 @@ priv fn write_built(caller: server.Caller, database: str, move built: Vec<Built>
         entries.push(Entry { measurement: measurement.text.clone(), rows, records: rows, content: move content })
     }
     for e in entries { if e.content is .Ok(b) { if type_refusal(database, e.measurement, b) is .Some(w) { return Answer { status: w.status, body: w.body.clone(), retry_after: w.retry_after } } } }
-    let w = write_entries(PROTOCOL, database, move entries, move drops, [])
+    let w = write_entries_in_turn(PROTOCOL, database, move entries, move drops, [], mut turn)
     count_write(LINE_PROTOCOL_METRICS, w, bytes)
     Answer { status: w.status, body: w.body.clone(), retry_after: w.retry_after, refused: w.refused.clone() }
 }
