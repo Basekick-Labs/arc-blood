@@ -1,0 +1,141 @@
+/// Which table is next, and how each one is doing. Nothing waits or is read here: the service and the worker are on top of it.
+namespace iceberg_export
+
+/// Times are of the clock that only goes forward, except `since_ms`, which is for people. `NEVER`: nothing is asked for.
+priv const NEVER: u64 = std.u64.MAX
+
+/// Requests have numbers that go up. A pass answers those that came before it began, because its list of files is younger.
+struct Entry {
+    asked: u64 = 0
+    /// The last request that a pass has answered in full: nothing waited, and it is published.
+    done: u64 = 0
+    /// The number when the pass that runs now began.
+    running: Option<u64> = .None
+    /// Not before.
+    due: u64 = NEVER
+    /// The last request that somebody waits for.
+    waited: u64 = 0
+    began_at: u64 = 0
+    failures: u64 = 0
+    retry_at: u64 = 0
+    /// Since when it is not as it should be, and why.
+    since_ms: i64 = 0
+    why: str = ""
+    waiting: Vec<Waiting> = []
+    left_out: u64 = 0
+}
+
+/// `ingest_ns`: the time between two passes of a table that ingest asks for. `longest_ns`: the longest wait after failures.
+struct Times { ingest_ns: u64, longest_ns: u64 }
+
+/// `blocked`: databases that are being deleted, with how many deletes.
+struct Board { times: Times, last: u64 = 0, entries: std.BTreeMap<str, Entry>, paused: bool = false, stopping: bool = false, blocked: std.BTreeMap<str, u64> }
+
+/// What a pass says to the board. `Partly`: some days wait, or the version is not published. `More`: it goes on.
+enum Outcome { Good { left_out: u64 }, More, Partly { why: str, waiting: Vec<Waiting>, left_out: u64 }, Bad { why: str }, Off }
+
+/// Whether a request is answered.
+@derive(Copy, Eq, Show)
+enum Settled { Yes, No, NotYet }
+
+fn new_board(move times: Times) -> Board { Board { times, entries: std.BTreeMap.new(), blocked: std.BTreeMap.new() } }
+
+fn database_of_table(table: str) -> str {
+    for i: u64 in 0..table.len() { if table.byte(i) == 0x2f { return table[0..i].clone() } }
+    table.clone()
+}
+
+/// Whether the next pass is one that somebody waits for.
+fn Entry.urgent(e: Entry) -> bool { e.waited > e.done }
+
+fn Board.entry(b: Board, table: str) -> Entry { b.entries.get_cloned(table) ?? Entry {} }
+
+/// The files of a table have changed. `soon`: a job did it. Otherwise it was ingest, which asks often.
+fn Board.ask(mut b: Board, table: str, now: u64, soon: bool) {
+    let e = b.entry(table)
+    b.last += 1
+    e.asked = b.last
+    let at = if soon || e.began_at == 0 { now } else { std.num.max(now, e.began_at.saturating_add(b.times.ingest_ns)) }
+    e.due = std.num.min(e.due, std.num.max(at, e.retry_at))
+    b.entries.insert(table.clone(), e)
+}
+
+/// Somebody waits for a pass that begins after this. Returns the number for `settled`. None when it is certain that there is none
+/// soon: the last one failed, or no pass may begin.
+fn Board.want(mut b: Board, table: str, now: u64) -> Option<u64> {
+    let e = b.entry(table)
+    if b.paused || b.stopping || e.failures > 0 || b.blocked.contains(database_of_table(table)) { return .None }
+    b.last += 1
+    e.asked = b.last
+    e.due = now
+    e.waited = b.last
+    b.entries.insert(table.clone(), e)
+    .Some(b.last)
+}
+
+fn Board.settled(b: Board, table: str, number: u64) -> Settled {
+    let e = b.entry(table)
+    if e.done >= number { return .Yes }
+    // A pass that began later has ended and left something, or there will be none.
+    if b.paused || b.stopping || e.failures > 0 || e.due == NEVER && e.running is .None { return .No }
+    .NotYet
+}
+
+/// The next table for a worker, and its number. `only_urgent`: for the worker that nothing else may keep busy.
+fn Board.take(mut b: Board, now: u64, only_urgent: bool) -> Option<str> {
+    if b.paused || b.stopping { return .None }
+    let best: Option<(str, Entry)> = .None
+    for (table, e) in b.entries.entries_cloned() {
+        if e.running is .Some(_) || e.due > now || (only_urgent && !e.urgent()) || b.blocked.contains(database_of_table(table)) { continue }
+        let better = if best is .Some((_, o)) { (e.urgent() && !o.urgent()) || (e.urgent() == o.urgent() && e.due < o.due) } else { true }
+        if better { best = .Some((table.clone(), e.clone())) }
+    }
+    let .Some((table, e)) = best else { return .None }
+    b.last += 1
+    e.running = .Some(b.last)
+    e.due = NEVER
+    e.began_at = now
+    b.entries.insert(table.clone(), e)
+    .Some(table)
+}
+
+/// The pass of a table is over.
+fn Board.end(mut b: Board, table: str, how: Outcome, now: u64, wall_ms: i64) {
+    let e = b.entry(table)
+    let .Some(number) = e.running else { return }
+    e.running = .None
+    match how {
+        .Good { left_out } => {
+            e.done = number
+            e.failures = 0
+            e.retry_at = 0
+            e.since_ms = 0
+            e.why = ""
+            e.waiting = []
+            e.left_out = left_out
+        },
+        // Others get their turn in between. Who waits for it goes on waiting.
+        .More => { e.due = std.num.min(e.due, now); e.failures = 0 },
+        .Partly { why, waiting, left_out } => {
+            e.left_out = left_out
+            e.waiting = waiting.clone()
+            b.fail_entry(mut e, why, now, wall_ms)
+        },
+        .Bad { why } => b.fail_entry(mut e, why, now, wall_ms),
+        // It was told to stop, and did not fail. What was asked for is still open.
+        .Off => e.due = std.num.min(e.due, now),
+    }
+    b.entries.insert(table.clone(), e)
+}
+
+fn Board.fail_entry(b: Board, mut e: Entry, why: str, now: u64, wall_ms: i64) {
+    if e.since_ms == 0 { e.since_ms = wall_ms }
+    e.why = why.clone()
+    // Who waited has been told that it failed.
+    e.waited = 0
+    e.failures = e.failures.saturating_add(1)
+    let wait = std.num.max(b.times.ingest_ns, 1_000_000_000)
+    for _ in 1..std.num.min(e.failures, 32) { wait = std.num.min(wait.saturating_mul(2), b.times.longest_ns) }
+    e.retry_at = now.saturating_add(wait)
+    e.due = e.retry_at
+}
