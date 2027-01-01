@@ -114,6 +114,8 @@ For the units this is one call for each table, `remove_cold(hold, table, cold, h
 
 The background looks twice a second whether an object is in `drop`, or a `removing` entry in a list, and begins step 2 then. After a try that failed it waits 30 seconds, and up to 15 minutes when that goes on, for local copies and for objects separately. The deletion of a database deletes the local copies itself, right after the entries are `removing`, so that they are gone with its answer; the background then finds none. So a removed file does not wait for the next round. `cold_files.to_remove` in `status` and the metric `arc_tiering_cold_objects_to_remove` say how many objects are still to be deleted.
 
+While this server needs the cold store and does not have it, `status` has `cold_store` with `"writable":false` and the `reason`: another server has it, it has data that this server does not know, it does not answer, or the 15 minutes after a start are not over. When a claim settles it, `claim` says what to check first and names the request; without a license it is absent, because `reconcile` needs one. The field is absent when all is well, before the first answer of the store, and when this server has no reason to change it. It is as old as the last renewal: up to 5 minutes after one that succeeded, and 30 seconds after one that failed, plus the time that the store takes to answer. For the 15 minutes after a claim it is absent too: files move then, and only the deletion of objects waits.
+
 | Who | Cold files |
 |---|---|
 | Query | reads them; a missing object is an error, never skipped. While DuckDB has it in memory its rows are still there: [query.md](query.md) |
