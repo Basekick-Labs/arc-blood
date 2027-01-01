@@ -128,11 +128,15 @@ struct Known {
     fixed: std.BTreeMap<str, arrow.DataType> = std.BTreeMap.new()
     /// The anchor is there and cannot be decoded.
     broken: bool = false
-    /// The data files were asked too, and `fixed` has what they said.
+    /// The data files were asked too, and `found` has what they said.
     asked: bool = false
+    /// [[FlushStore.changes]] at that time: with another number the cold ones are asked again.
+    asked_changes: u64 = 0
     /// They are not asked again until then.
     ask_at: u64 = 0
-    /// The last answer lacks the types of cold files. `fixed` has what it said, but `asked` stays false.
+    /// What the data files said, by folded names. A column that is in `fixed` too has that type.
+    found: std.BTreeMap<str, arrow.DataType> = std.BTreeMap.new()
+    /// The last answer lacks the types of cold files. `found` has what it said, but `asked` stays false.
     unsure: bool = false
     /// All data files were read. The anchor is complete when none of these files is being written any more.
     complete_after: Option<Vec<str>> = .None
@@ -232,7 +236,7 @@ pub layer Schemas.Live(on: bool): Schemas needs { FlushStore, std.sys.Clock, std
         for _ in 0..2 {
             let before = state.with_mutex { mut r => r.forgotten }
             load(on, state, id, database, measurement, insist)
-            let found = fixed_types(state, id, database, measurement, b, insist)
+            let found = fixed_types(on, state, id, database, measurement, b, insist)
             if found.is_some() || state.with_mutex({ mut r => r.forgotten }) == before { return found }
         }
         .None
@@ -456,10 +460,23 @@ priv fn Known.respelled(k: Known, columns: [SchemaColumn]) -> Vec<SchemaColumn> 
 
 priv enum Ask { Unknown, Known(std.BTreeMap<str, arrow.DataType>), Files }
 
+priv fn Known.types(k: Known) -> std.BTreeMap<str, arrow.DataType> {
+    if k.found.is_empty() { return k.fixed.clone() }
+    let out = k.found.clone()
+    for (name, t) in k.fixed.entries_cloned() { out.insert(name.clone(), t.clone()) }
+    out
+}
+
+/// The first type of each column stays.
+priv fn Known.note_found(mut k: Known, columns: [SchemaColumn]) {
+    for c in columns { let fold = fold_name(c.name); if !k.found.contains(fold) { k.found.insert(move fold, c.data_type.clone()) } }
+}
+
 /// The anchor is complete and does not have some of the columns of `b`, and nothing speaks against the others. Then no
 /// file should have them, and a write need not wait until somebody has read the types of every cold file.
-priv fn Known.only_lacks(k: Known, b: Batch) -> bool {
-    if !k.loaded || k.fields.is_empty() || !k.complete { return false }
+priv fn Known.only_lacks(k: Known, b: Batch, on: bool) -> bool {
+    // While `query.stable_schema` is off nobody adds a column.
+    if !on || !k.loaded || k.fields.is_empty() || !k.complete { return false }
     for c in b.columns {
         if k.at.get_cloned(fold_name(c.name)) is .Some(i) && k.fields[i].data_type is .Boolean && !(c.kind() is .Bool) { return false }
     }
@@ -467,9 +484,9 @@ priv fn Known.only_lacks(k: Known, b: Batch) -> bool {
 }
 
 /// Whether the anchor answers for the columns of `b`, or the data files have to.
-priv fn Known.ask(k: Known, b: Batch, now: u64, insist: bool) -> Ask {
+priv fn Known.ask(k: Known, b: Batch, on: bool, now: u64, insist: bool) -> Ask {
     if !k.loaded && !k.broken { return .Unknown }
-    if k.asked { return .Known(k.fixed.clone()) }
+    if k.asked { return .Known(k.types()) }
     let sure = k.loaded && !k.fields.is_empty() && k.complete
     if sure {
         for c in b.columns {
@@ -479,15 +496,34 @@ priv fn Known.ask(k: Known, b: Batch, now: u64, insist: bool) -> Ask {
             if k.fields[i].data_type is .Boolean && !(c.kind() is .Bool) { sure = false }
         }
     }
-    if sure { return .Known(k.fixed.clone()) }
+    if sure { return .Known(k.types()) }
     if now >= k.ask_at || insist { return .Files }
-    if k.unsure && k.only_lacks(b) { .Known(k.fixed.clone()) } else { .Unknown }
+    if k.unsure && k.only_lacks(b, on) { .Known(k.types()) } else { .Unknown }
 }
 
-priv fn fixed_types(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, database: str, measurement: str, b: Batch, insist: bool) -> Option<std.BTreeMap<str, arrow.DataType>>
+/// Other files are cold than when the files were asked. Most often one has gone there, and its types are known already; only
+/// what is in memory is looked at, so that a move costs the writes nothing.
+priv fn look_at_cold(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, database: str, measurement: str) needs { FlushStore } {
+    let changes = FlushStore.changes(database, measurement)
+    let (due, forgotten) = state.with_mutex { mut r => (match r.known.get_view_str(id) { .Some(k) => k.asked && k.asked_changes != changes, .None => false }, r.forgotten) }
+    if !due { return }
+    // When nobody can tell now, what is known stays, and the next write asks again.
+    let .Some(cold) = FlushStore.cold(database, measurement) else { return }
+    state.with_mutex { mut r =>
+        if r.forgotten != forgotten { return }
+        let i = r.slot(id)
+        let all = r.known.values_view_mut()
+        all[i].note_found(cold.columns)
+        all[i].asked_changes = cold.changes
+        if cold.unsure { all[i].asked = false }
+    }
+}
+
+priv fn fixed_types(on: bool, state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, database: str, measurement: str, b: Batch, insist: bool) -> Option<std.BTreeMap<str, arrow.DataType>>
     needs { FlushStore, std.sys.Clock, std.Log } {
+    look_at_cold(state, id, database, measurement)
     let now = std.sys.Clock.now()
-    let (step, forgotten): (Ask, u64) = state.with_mutex { mut r => (match r.known.get_view_str(id) { .Some(k) => k.ask(b, now, insist), .None => .Unknown }, r.forgotten) }
+    let (step, forgotten): (Ask, u64) = state.with_mutex { mut r => (match r.known.get_view_str(id) { .Some(k) => k.ask(b, on, now, insist), .None => .Unknown }, r.forgotten) }
     match move step {
         .Unknown => return .None,
         .Known(t) => return .Some(move t),
@@ -503,15 +539,17 @@ priv fn fixed_types(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, d
         let all = r.known.values_view_mut()
         match move found {
             .Ok(list) => {
-                let types = std.mem.take(mut all[i].fixed)
-                for c in list.columns { let fold = fold_name(c.name); if !types.contains(fold) { types.insert(move fold, c.data_type.clone()) } }
-                all[i].fixed = types.clone()
+                // Types of files that are gone are forgotten, but not by an answer that lacks some.
+                if !list.unsure { all[i].found.clear() }
+                all[i].note_found(list.columns)
+                let types = all[i].types()
                 all[i].asked = !list.unsure
+                all[i].asked_changes = list.changes
                 first = list.unsure && !all[i].unsure
                 all[i].unsure = list.unsure
-                if !list.unsure { return .Some(move types) }
+                if !list.unsure { all[i].ask_at = 0; return .Some(move types) }
                 all[i].ask_at = std.sys.Clock.now() + READ_AGAIN_NS
-                accepted = insist || all[i].only_lacks(b)
+                accepted = insist || all[i].only_lacks(b, on)
                 if accepted { .Some(move types) } else { .None }
             }
             .Err(_) => { all[i].ask_at = std.sys.Clock.now() + READ_AGAIN_NS; .None }
