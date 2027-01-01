@@ -93,7 +93,11 @@ Files are compared by location and size. Which files belong together is decided 
 Only files that go into the commit count for its limit, so those that wait or are left out never keep out others. "There is more" is only said after a commit.
 
 Names that are not data (`storage.OwnDirs`, one rule for every unit):
-- A name with a dot: the namespace of database `a.b` is `__iceberg_namespace_v1__:["arc_a.b"]`, as iceberg-go writes it, in the catalog and as the directory. An older Go Arc wrote `arc_a.b`. Such an entry in the catalog fails its table, with both names, because a second table would be made beside it. Go does the same until `namespace_migration_dry_run` is false, and then moves the entry; the port does not **[diff]**. Without files of the measurement the entry is left alone: it can also belong to an edge.
+- A name with a dot: the namespace of database `a.b` is `__iceberg_namespace_v1__:["arc_a.b"]`, as iceberg-go writes it, in the catalog and as the directory.
+  - Its locations are percent-encoded, as Go's are. So DuckDB and PyIceberg, which do not decode them, find such a table and cannot read it, also one of Go Arc.
+  - A name that also has `&`, `<`, `>`, `"` or a control character would need a backslash in the directory, which no key may have: the table fails with that error.
+  - An older Go Arc wrote `arc_a.b`. A table whose entry in the catalog has that name fails, with both names, because a second one would be made beside it. Go refuses it too until `namespace_migration_dry_run` is false, and then renames the entry, with the files still in `arc_a.b.db`. The port does not rename it, and a table that Go has renamed fails as well, because its files are in another directory **[diff]**. Nothing of either is lost or changed.
+  - When the catalog cannot be read, the table fails; Go goes on **[diff]**. Without files of the measurement the old entry is left alone: it can also belong to an edge.
 - The REST catalog and the export's own comparison use the same rule.
 - `<prefix>_*.db` at the top of the store, also in iceberg-go's encoded form for a name with a dot; and a warehouse `wh` below the root, as `wh`.
   - `GET /api/v1/databases`, SHOW DATABASES and SHOW TABLES do not list them. A database route with such a name: 404, create 400 `Database name 'wh' is reserved`, delete 403, as in Go.

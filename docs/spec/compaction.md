@@ -284,7 +284,7 @@ Local: chmod 0600, fsync, rename into the storage root, fsync the directory. Fal
 - After the copy or move, the size in storage must be the size of the local file.
 - `db` must have `TimeZone` UTC, `enable_geoparquet_conversion` false and no `default_collation`, or the job fails: other settings would write other times and types, or find different texts equal.
 - A key that is in the list twice, or a file with two names, is read once. Both names are deleted.
-- **Repeated rows** are removed as in 6.3. Compacted files carry `arc:tags`, so later passes deduplicate them (the case `s3/compacted` in `conformance/exceptions.toml`). The mark holds the tags of all inputs that have a column, sorted. Files from a continuous query keep `arc:dedup_exact`.
+- **Repeated rows** are removed as in 6.3. Compacted files carry `arc:tags`, so later passes deduplicate them. The cases `s3/compacted`, `swap/compacted-again`, `swap/compacted+live` and `swap/compacted-again+live` have the mark in `conformance/exceptions.toml`. The mark holds the tags of all inputs that have a column, sorted. Files from a continuous query keep `arc:dedup_exact`.
   - Rows are repeats when DuckDB finds them equal, once each column has one type for all files. So `0.0` equals `-0.0`, two texts that are no time are both NULL, and whole numbers above 2^53 can become equal when another file has the column as DOUBLE.
   - `JobReport.repeated_rows` is the number of rows left out.
   - A tag that is there twice in another case (`Host`, `host`) counts once, as DuckDB sees one column.
