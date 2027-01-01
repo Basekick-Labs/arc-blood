@@ -226,6 +226,15 @@ A restore is refused in every mode when there is any list, also one that only ha
 
 **Objects that no list names** come from an older data directory or a clone, and can belong to another server. `status` counts them after a `scan`, and `reconcile` deletes them only when the operator asks for that.
 
+**Lists in a backup** (`pkg/tiering/list_copies.blood`; the backup and the restore do not use it yet). They close the gap below for a server that has lost its data directory.
+
+- The backup takes each list under the same hold of everything under which it chooses the hot files and copies `arc.db`, so all three tell of one moment. Entries that are `copying` stay out, because their hot files count and are in the backup. `removing` entries and `drop` stay in, or nothing would name these objects again. The cold files themselves are in no backup: protect the bucket.
+- Lists, hot files and `arc.db` come back from the same backup. The copies of the lists in the cold store are newer and not used: with files that were compacted since, rows would count twice.
+- Only into a data directory without any list and without a token (`refuse_lists`): beside them, an old `drop` could be worked off at once. Afterwards the server reads the cold files and changes nothing in the store until the operator claims it.
+- Before anything is changed, each file of the lists is looked for in the cold store, by listing its tables (`missing_files`), which needs `s3:ListBucket`. A store that does not answer, or a file that is not there with its size, refuses the restore. The operator can give the missing files up; then their entries are left out, and nothing in the bucket is deleted for it.
+- **Missing need not mean lost.** An object that is found missing or damaged right before its hot copy is deleted makes the hot copy count again, and the next move stores it under another name. So the refusal names objects that have the same key with another tag, and giving up the file would leave those rows out.
+- What has changed in the store since the backup: a file that was moved since is in the backup as a hot file and counts once, and its object is named by no list. A file that was deleted since is missing, and looks like a lost one.
+
 **Known gap: no restore on a server that has moved files.** Go Arc can do that. Until this port can, there are two ways: restore into a new, empty data directory without a cold store in the settings, and copy from there what is needed with `/api/v1/query` and the write routes; or move everything back first, then restore. Backups do not contain cold files: protect the bucket itself, with versioning or a copy.
 
 **Known limits:** single files or directories put back by hand; a copy of the data directory that was made while the server ran.
