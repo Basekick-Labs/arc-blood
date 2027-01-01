@@ -38,6 +38,7 @@ Scope: a local disk. No cluster, no edge sync, and no `iceberg.load_export_min_i
 ## 4. Names and places
 
 - The namespace of database `d` is `<prefix>_d`. A table is in `<warehouse>/<prefix>_d.db/T`. When `d` has a dot, the directory is `__iceberg_namespace_v1__:["<prefix>_d"].db`, and only this one way to write it counts. A directory of two levels is not ours.
+- Clients and a database with a dot [O]: PyIceberg 0.12 finds the table and cannot read its files, because it does not decode the location. DuckDB 1.5.6 does not find it: it takes the dot for the border between two levels. New databases cannot have a dot.
 - With the warehouse at the root of the store, a table can also be beside its data, in `d/T/metadata`; Go writes it there with `iceberg.layout=colocated`. The place in the warehouse comes first.
 - Not served: names that begin with `.` or `_`, or have `/`, `\`, `%` or a control character; names that the store refuses; the warehouse's own directories. In the warehouse also names with `#` or `?` [O].
 - `metadata-location` in the warehouse has the names as they are and only the root encoded [O]. Beside the data, all of it is encoded.
