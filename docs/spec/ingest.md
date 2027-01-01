@@ -270,7 +270,7 @@ New columns go into a `_schema/` file with the mark before the data file is stor
 |---|---|---|
 | `max_buffer_size` | 50000 rows | 2 |
 | `max_buffer_age_ms` | 5000 | 2 |
-| `shard_count` | 32; no effect | 2 |
+| `shard_count` | 32; no effect in the port | 2 |
 | `flush_workers` | 2 x CPUs, 8 to 64; see section 4 | 2 |
 | `flush_queue_size` | 4 x workers, at least 100 | 2 |
 | `flush_timeout_seconds` | 30 per file; <= 0 is 30 | 2 |

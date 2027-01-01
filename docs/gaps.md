@@ -6,9 +6,11 @@ Go Arc at `047188b2` against this port at `e4572887`. The first list is written 
 python3 scripts/gaps.py --go-repo GO_ARC_CHECKOUT --go GO_BINARY --bin target/arc --license LICENSE_FILE
 ```
 
-It rewrites the parts between the markers, and puts the full lists into `target/gaps/`. Each route is asked for without a token and with tokens that may only read, write or delete; the port is started once for each setting, with another value than the default. Without a license the routes that need one cannot be told apart. What the script cannot see is whether a route does all that Go Arc's does: that is what the [conformance cases](spec/conformance.md) are for, and the differences that are meant are marked **[diff]** in the specs.
+It rewrites the parts between the markers, and puts the full lists into `target/gaps/`. Each route is asked for without a token and with tokens that may only read, write or delete; the port is started once for each setting, with another value than the default. Without a license the routes that need one cannot be told apart. It starts what was built, so build `target/arc` from the same commit. Settings are tried one at a time, with one value and without a license, so what only a combination does is not seen. What the script cannot see either is whether a route does all that Go Arc's does: that is what the [conformance cases](spec/conformance.md) are for, and the differences that are meant are marked **[diff]** in the specs.
 
-**Left out on purpose**, and so not listed: clustering with its re-homing and reconciliation, Flight SQL, edge sync, telemetry, and ready-made binaries.
+**Left out on purpose**, and so not listed: clustering with its re-homing and reconciliation, Flight SQL, edge sync, telemetry, the FIPS build, and ready-made binaries.
+
+**Coming from Go Arc:** a data directory that lists files in cold storage, or whose `arc.db` has the index of Go Arc's tiering, stops the start with a text that says what to do. Work: tiering, with [#260](https://github.com/Basekick-Labs/arc-blood/pull/260).
 
 **On hold:** RBAC ([#108](https://github.com/Basekick-Labs/arc-blood/pull/108)).
 
@@ -18,33 +20,39 @@ It rewrites the parts between the markers, and puts the full lists into `target/
 
 | # | What | What happens today | Work |
 |---|---|---|---|
-| 1 | **Restoring a backup** | `POST /api/v1/backup/restore` answers 501; Go Arc can restore the backups. 9 conformance cases wait for it | backup, [#279](https://github.com/Basekick-Labs/arc-blood/pull/279); the route and the staged `arc.db` after that |
+| 1 | **Restoring a backup** | `POST /api/v1/backup/restore` answers 501; Go Arc can restore the backups. 10 entries of the conformance table below wait for it | backup, [#279](https://github.com/Basekick-Labs/arc-blood/pull/279); without a route so far |
 | 2 | **Prometheus remote write**, `POST /api/v1/write/prometheus` | 404. 7 cases are recorded, and the four metrics for it stay 0 | nobody |
 | 3 | **Continuous queries by their interval** | they only run by hand, and the start says so | lifecycle, [#269](https://github.com/Basekick-Labs/arc-blood/pull/269) |
 | 4 | **Azure Blob Storage and Google Cloud Storage** for the data | the start is refused | Azure: the client is there (`pkg/arc_azure`), but not in the server, and has no managed identity. GCS: nobody, and a key file needs RS256 signatures, which Blood lacks |
-| 5 | **Moving files to cold storage**: `/api/v1/tiering/migrate` and `/reconcile`, and the schedule | 404; a cold store stops the start while tiering is on | tiering; reading from a cold store is [#260](https://github.com/Basekick-Labs/arc-blood/pull/260). Azure and GCS as cold store: nobody |
-| 6 | **Iceberg**: export, REST catalog, AWS Glue | `iceberg.enabled` stops the start. Tables and catalog exist as packages | iceberg, [#280](https://github.com/Basekick-Labs/arc-blood/pull/280). Glue: nobody |
+| 5 | **Moving files to cold storage**: `/api/v1/tiering/migrate` and `/reconcile`, also by the schedule | 404; the schedule only scans. A cold store stops the start while tiering is on, and so does tiering with the data on S3 | tiering; reading from a cold store is [#260](https://github.com/Basekick-Labs/arc-blood/pull/260). Azure and GCS as cold store: nobody |
+| 6 | **Iceberg**: export, REST catalog, AWS Glue | `iceberg.enabled` stops the start. Tables and catalog exist as packages | iceberg, last [#280](https://github.com/Basekick-Labs/arc-blood/pull/280), merged since. Glue: nobody |
 | 7 | **`license.key`**: activation with the license server, and the renewals | a warning at the start; only `license.file_path` gives a license | nobody |
 | 8 | **Limits for memory under load**: `ingest.max_buffered_bytes` = `auto`, `ingest.max_write_bytes_in_flight` | no effect, with a warning. A fixed size for `max_buffered_bytes` works. `arc_buffer_memory_limit_bytes` and `arc_buffer_memory_pressure` stay 0 | nobody |
 | 9 | **Rows twice after a write to S3 that failed and arrived later** | the port asks the store once whether the file is there. When that gets no answer either, a replay can store the rows again, and the log says so. Go Arc remembers such files and removes the copy once the rows are stored elsewhere | nobody |
-| 10 | **Backups to S3, Azure or GCS**, and named targets | settings for it stop the start | data on S3 as the source is [#275](https://github.com/Basekick-Labs/arc-blood/pull/275). Object stores as the destination: nobody |
+| 10 | **Backups to S3, Azure or GCS**, and named targets | settings for it stop the start. **With the data on S3 there are no backups at all**, and the start says so | data on S3 as the source is [#275](https://github.com/Basekick-Labs/arc-blood/pull/275). Object stores as the destination: nobody |
 | 11 | **Slow-query log**, `query.slow_query_threshold_ms` | no effect, **and nothing says so**; `arc_slow_queries_total` stays 0 | query |
-| 12 | **Fresh reads**, `x-arc-freshness: flush` | 403, as in Go Arc with the setting off; switching it on stops the start | query, on top of [#276](https://github.com/Basekick-Labs/arc-blood/pull/276) |
+| 12 | **Fresh reads**, `x-arc-freshness: flush` | 403, as in Go Arc with the setting off; switching it on stops the start | query, on top of [#276](https://github.com/Basekick-Labs/arc-blood/pull/276), merged since |
 | 13 | **Writes that wait until their rows can be read**, `x-arc-wait: visible` | as 12, with `ingest.wait_visible_enabled` | nobody |
 | 14 | **Only TLS 1.3**: for clients of the server, for S3 and for MQTT brokers | a client or store that has only TLS 1.2 cannot connect. Go Arc takes 1.2 | nobody: Blood has no 1.2 |
 | 15 | **MQTT** over `ws://` and `wss://`, with client certificates, or without a check of the broker's | such a subscription is refused, with the reason | nobody: the last two need Blood's TLS client |
 | 16 | **DuckDB extensions**, `database.extensions` | stops the start | nobody |
 | 17 | **`x-arc-profile: true`** | ignored: the answer has no `profile`, and nothing says why | query |
-| 18 | **The time of a file in its name** to read fewer files: `query.file_time_pruning`, `delete.time_pruning` | a query for the last minutes reads the whole hour, and a row delete reads every file. The first is said at the start, **the second is not** | query: another way, by the times in the file ([#277](https://github.com/Basekick-Labs/arc-blood/pull/277) comes first). Delete: nobody |
+| 18 | **The time of a file in its name** to read fewer files of the current hour, `query.file_time_pruning`, on by default in Go Arc | a query for the last minutes reads the whole hour. The start says so only when the key is set | query: another way, by the times in the file ([#277](https://github.com/Basekick-Labs/arc-blood/pull/277) comes first) |
 | 19 | **Cache for files on S3**, `query.enable_s3_cache` | stops the start | nobody |
 | 20 | **Looking into the process**: `/api/v1/debug/memstats`, `/duckdb-memory`, `/free-os-memory`, and pprof with `ARC_DEBUG_PPROF` | 404. The first and the last are about Go's runtime; what DuckDB holds would be as useful here | nobody |
 | 21 | **How long rows take until they are stored**, `arc_ingest_publish_delay_*` | stays 0 | nobody |
 | 22 | **Parquet**: pages of version 2, page index, no statistics | version 1 is written, and for `ingest.data_page_version` **nothing says so**; the other two warn. Readers do not notice | nobody: needs Blood's `parquet` |
-| 23 | **Cold databases and tables in `SHOW`**: the column `tier`, and tables whose files are all cold | not shown | nobody |
+| 23 | **Imports at the same time**: `ingest.import_write_concurrency` = 0, the default | one import at a time. Go Arc takes the number from memory and cores. Nothing says so | nobody |
+| 24 | **Results with UNION, BIGNUM or GEOMETRY** | 501; Go Arc gives GEOMETRY as base64 | nobody |
 
 Smaller ones, all without anybody who works on them:
 
 - `query.cancel_on_client_disconnect = false`: a query always ends with its client. The start says so.
+- `SHOW DATABASES` has no column `tier`.
+- `delete.time_pruning`, `ingest.shard_count`: nothing says that they have no effect. That a delete reads every file is meant.
+- `query.empty_range_anchor_scan`, experimental in Go Arc. The start says so when it is set.
+- A proxy variable such as `https_proxy` stops the start with data on S3, and MQTT does not use `all_proxy`.
+- `database.max_connections` is at most 64. The start says so.
 - The warning that Arc started without a configuration file, so that backups have none.
 - The warning for Arrow dictionaries of more than 65,536 words.
 - Deleting many objects with one request on Azure.
@@ -58,18 +66,19 @@ Each setting was given another value, one at a time. "Reads it" says that code o
 
 | What happens when it is set | Keys |
 |---|---|
-| **No effect, and nothing says so** | `delete.time_pruning`, `ingest.data_page_version`, `query.slow_query_threshold_ms` |
-| No effect or a part of it, and the start says so | `ingest.max_buffered_bytes`, `ingest.max_write_bytes_in_flight`, `ingest.write_page_index`, `ingest.write_statistics`, `license.key`, `query.cancel_on_client_disconnect`, `query.empty_range_anchor_scan`, `query.file_time_pruning`, `query.file_time_pruning_margin_seconds`, `tiered_storage.enabled` |
+| **No effect, and nothing says so** | `delete.time_pruning`, `ingest.data_page_version`, `ingest.shard_count`, `query.slow_query_threshold_ms` |
+| No effect or a part of it, and the start says so | `continuous_query.enabled`, `ingest.max_buffered_bytes`, `ingest.max_write_bytes_in_flight`, `ingest.write_page_index`, `ingest.write_statistics`, `license.key`, `query.cancel_on_client_disconnect`, `query.empty_range_anchor_scan`, `query.file_time_pruning`, `query.file_time_pruning_margin_seconds`, `tiered_storage.enabled` |
 | The start is refused | `backup.default_target`, `backup.target_names`, `database.extensions`, `iceberg.enabled`, `iceberg.glue.enabled`, `iceberg.rest_catalog_enabled`, `ingest.wait_visible_enabled`, `query.enable_s3_cache`, `query.fresh_flush_enabled`, `storage.backend` |
-| No effect, belongs to `iceberg.enabled` | `iceberg.cold_rescan_interval`, `iceberg.export_lag_table_series`, `iceberg.glue.catalog_id`, `iceberg.glue.region`, `iceberg.glue.sync_interval`, `iceberg.ingest_append_enabled`, `iceberg.ingest_export_concurrency`, `iceberg.ingest_export_interval`, `iceberg.layout`, `iceberg.load_export_min_interval`, `iceberg.min_version_age`, `iceberg.namespace_migration_dry_run`, `iceberg.namespace_prefix`, `iceberg.orphan_sweep_enabled`, `iceberg.reconcile_concurrency`, `iceberg.reconcile_interval`, `iceberg.retain_snapshots`, `iceberg.warehouse` |
+| Only checked or shown, by itself without an effect | `ingest.wait_visible_min_interval_ms`, `tiered_storage.cold.backend`, `tiered_storage.cold.enabled`, `tiered_storage.default_hot_max_age_days`, `tiered_storage.migration_timeout` |
+| No effect, belongs to `iceberg.enabled` | `iceberg.catalog_db_path`, `iceberg.cold_rescan_interval`, `iceberg.export_lag_table_series`, `iceberg.glue.catalog_id`, `iceberg.glue.region`, `iceberg.glue.sync_interval`, `iceberg.ingest_append_enabled`, `iceberg.ingest_export_concurrency`, `iceberg.ingest_export_interval`, `iceberg.layout`, `iceberg.load_export_min_interval`, `iceberg.min_version_age`, `iceberg.namespace_migration_dry_run`, `iceberg.namespace_prefix`, `iceberg.orphan_sweep_enabled`, `iceberg.reconcile_concurrency`, `iceberg.reconcile_interval`, `iceberg.retain_snapshots`, `iceberg.warehouse` |
 | No effect, belongs to `ingest.max_write_bytes_in_flight` | `ingest.write_admission_wait_ms` |
 | No effect, belongs to `query.enable_s3_cache` | `query.s3_cache_size`, `query.s3_cache_ttl_seconds` |
 | No effect, belongs to `query.fresh_flush_enabled` | `query.fresh_flush_max_waiters`, `query.fresh_flush_min_interval_ms` |
 | No effect, belongs to `storage.backend` | `storage.azure_account_key`, `storage.azure_account_name`, `storage.azure_connection_string`, `storage.azure_container`, `storage.azure_endpoint`, `storage.azure_prefix`, `storage.azure_sas_token`, `storage.azure_use_managed_identity`, `storage.gcs_bucket`, `storage.gcs_credentials_file`, `storage.gcs_endpoint`, `storage.gcs_prefix` |
-| No effect, belongs to `tiered_storage.cold.backend` | `tiered_storage.cold.azure_account_key`, `tiered_storage.cold.azure_account_name`, `tiered_storage.cold.azure_connection_string`, `tiered_storage.cold.azure_container`, `tiered_storage.cold.azure_endpoint`, `tiered_storage.cold.azure_prefix`, `tiered_storage.cold.azure_sas_token`, `tiered_storage.cold.azure_use_managed_identity`, `tiered_storage.cold.gcs_bucket`, `tiered_storage.cold.gcs_credentials_file`, `tiered_storage.cold.gcs_endpoint`, `tiered_storage.cold.gcs_prefix` |
+| No effect, belongs to `tiered_storage.cold.enabled` | `tiered_storage.cold.azure_account_key`, `tiered_storage.cold.azure_account_name`, `tiered_storage.cold.azure_connection_string`, `tiered_storage.cold.azure_container`, `tiered_storage.cold.azure_endpoint`, `tiered_storage.cold.azure_prefix`, `tiered_storage.cold.azure_sas_token`, `tiered_storage.cold.azure_use_managed_identity`, `tiered_storage.cold.gcs_bucket`, `tiered_storage.cold.gcs_credentials_file`, `tiered_storage.cold.gcs_endpoint`, `tiered_storage.cold.gcs_prefix`, `tiered_storage.cold.s3_access_key`, `tiered_storage.cold.s3_bucket`, `tiered_storage.cold.s3_ca_cert_file`, `tiered_storage.cold.s3_endpoint`, `tiered_storage.cold.s3_path_style`, `tiered_storage.cold.s3_prefix`, `tiered_storage.cold.s3_region`, `tiered_storage.cold.s3_secret_key`, `tiered_storage.cold.s3_use_ssl` |
 | No effect, belongs to `tiered_storage.enabled` | `tiered_storage.migration_batch_size`, `tiered_storage.migration_history_retention_days`, `tiered_storage.migration_max_concurrent` |
-| No effect in Go Arc either, or only in a cluster | `cache.default_ttl`, `cache.enabled`, `cache.max_size_mb`, `compaction.completion_dir`, `compaction.completion_orphan_timeout_ms`, `compaction.completion_watcher_interval_ms`, `database.enable_wal`, `ingest.shard_count` |
-| The port reads it | the other 140 |
+| No effect in Go Arc either, or only in a cluster | `cache.default_ttl`, `cache.enabled`, `cache.max_size_mb`, `compaction.completion_dir`, `compaction.completion_orphan_timeout_ms`, `compaction.completion_watcher_interval_ms`, `database.enable_wal` |
+| The port reads it | the other 124 |
 
 <!-- end settings -->
 
@@ -87,13 +96,13 @@ Names of headers in Go Arc's source and nowhere in the port's: `x-arc-profile`, 
 
 ## Metrics
 
-Both servers show the same names. So a dashboard loads, but an alert on a metric that nothing changes stays silent. Apart from the features above, these matter for alerts: `arc_compaction_manifests_parked_unparseable_total` (the port does set such files aside, and logs it), `arc_ingest_flush_failure_latch_age_seconds`, `arc_wal_held_files`, `arc_storage_unaddressable_files`, `arc_backup_skipped_files`. Nobody has them. `arc_goroutines` and `arc_gc_cycles_total` are about Go's runtime.
+Both servers show the same names. So a dashboard loads, but an alert on a metric that nothing changes stays silent. Apart from the features above, these matter for alerts: `arc_compaction_manifests_parked_unparseable_total` (the port does set such files aside, and logs it), `arc_ingest_flush_failure_latch_age_seconds`, `arc_storage_unaddressable_files`, `arc_backup_skipped_files`. Nobody has them. `arc_goroutines` and `arc_gc_cycles_total` are about Go's runtime.
 
 <!-- begin metrics: written by scripts/gaps.py -->
 
-Shown by both, and moved by the jobs only in Go Arc: `arc_buffer_memory_limit_bytes`, `arc_gc_cycles_total`, `arc_goroutines`, `arc_iceberg_export_lag_seconds_count`, `arc_iceberg_export_lag_seconds_sum`, `arc_ingest_publish_delay_max_seconds`, `arc_ingest_publish_delay_seconds_count`, `arc_ingest_publish_delay_seconds_sum`, `arc_prometheus_remote_write_errors_total`, `arc_prometheus_remote_write_requests_total`. Fields of `/api/v1/metrics` that only Go Arc has: none.
+Shown by both, and moved by the jobs only in Go Arc (Iceberg, which is on only there, is left out): `arc_gc_cycles_total`, `arc_ingest_publish_delay_max_seconds`, `arc_ingest_publish_delay_seconds_count`, `arc_ingest_publish_delay_seconds_sum`. Fields of `/api/v1/metrics` that only Go Arc has: none.
 
-Shown by the port, but nothing in its source ever changes them, without those of clustering, edge sync and Flight SQL: `arc_backup_skipped_files`, `arc_buffer_memory_limit_bytes`, `arc_buffer_memory_pressure`, `arc_compaction_copy_fallback_total`, `arc_compaction_finished_total`, `arc_compaction_manifests_parked_unparseable_total`, `arc_compaction_wedged_total`, `arc_iceberg_export_backlog_files_total`, `arc_iceberg_export_pending_seconds`, `arc_iceberg_files_left_out`, `arc_iceberg_ingest_append_fallbacks_total`, `arc_iceberg_ingest_append_files_total`, `arc_iceberg_ingest_appends_total`, `arc_iceberg_load_fresh_total`, `arc_iceberg_vanished_passes_total`, `arc_ingest_ambiguous_writes_abandoned_total`, `arc_ingest_ambiguous_writes_recorded_total`, `arc_ingest_ambiguous_writes_removed_total`, `arc_ingest_flush_failure_latch_age_seconds`, `arc_ingest_forced_flushes_total`, `arc_ingest_future_stamped_rows_total`, `arc_ingest_publish_delay_max_seconds`, `arc_ingest_wait_visible_over_resolved_total`, `arc_ingest_wait_visible_total`, `arc_ingest_wait_visible_waiters`, `arc_ingest_write_admission_rejections_total`, `arc_ingest_write_admission_waits_total`, `arc_ingest_write_bytes_in_flight`, `arc_prometheus_remote_write_bytes_total`, `arc_prometheus_remote_write_errors_total`, `arc_prometheus_remote_write_records_total`, `arc_prometheus_remote_write_requests_total`, `arc_query_cold_mark_skipped_total`, `arc_query_cold_unlisted_skipped_total`, `arc_query_days_read_unlisted_total`, `arc_query_engine_executions_total`, `arc_query_file_time_pruning_anomalous_kept_total`, `arc_query_file_time_pruning_cap_fallback_total`, `arc_query_file_time_pruning_expanded_total`, `arc_query_file_time_pruning_files_dropped_total`, `arc_query_file_time_pruning_files_listed_total`, `arc_query_file_time_pruning_nothing_dropped_total`, `arc_query_file_time_pruning_passes_total`, `arc_query_file_time_pruning_zero_survivors_total`, `arc_query_fresh_flush_waiters`, `arc_slow_queries_total`, `arc_storage_invalid_path_quarantined_total`, `arc_storage_unaddressable_files`, `arc_tiering_cold_rows_missing_objects`, `arc_tiering_cold_rows_missing_objects_hot_copy`, `arc_tiering_cold_rows_retired_by_reader_total`, `arc_wal_coverage_lost_total`, `arc_wal_coverage_refused_total`, `arc_wal_held_files`, `arc_wal_parked_bytes`, `arc_wal_parked_files`, `arc_wal_registered_floor_lag`.
+Shown by the port, but nothing in its source ever changes them, without those that are only for a cluster, edge sync or Flight SQL: `arc_backup_skipped_files`, `arc_buffer_memory_limit_bytes`, `arc_buffer_memory_pressure`, `arc_compaction_copy_fallback_total`, `arc_compaction_manifests_parked_unparseable_total`, `arc_iceberg_export_backlog_files_total`, `arc_iceberg_export_lag_seconds`, `arc_iceberg_export_pending_seconds`, `arc_iceberg_files_left_out`, `arc_iceberg_ingest_append_fallbacks_total`, `arc_iceberg_ingest_append_files_total`, `arc_iceberg_ingest_appends_total`, `arc_iceberg_load_fresh_total`, `arc_iceberg_vanished_passes_total`, `arc_ingest_ambiguous_writes_abandoned_total`, `arc_ingest_ambiguous_writes_recorded_total`, `arc_ingest_ambiguous_writes_removed_total`, `arc_ingest_flush_failure_latch_age_seconds`, `arc_ingest_forced_flushes_total`, `arc_ingest_future_stamped_rows_total`, `arc_ingest_publish_delay_max_seconds`, `arc_ingest_publish_delay_seconds`, `arc_ingest_wait_visible_over_resolved_total`, `arc_ingest_wait_visible_seconds`, `arc_ingest_wait_visible_total`, `arc_ingest_wait_visible_waiters`, `arc_ingest_write_admission_rejections_total`, `arc_ingest_write_admission_waits_total`, `arc_ingest_write_bytes_in_flight`, `arc_prometheus_remote_write_bytes_total`, `arc_prometheus_remote_write_errors_total`, `arc_prometheus_remote_write_records_total`, `arc_prometheus_remote_write_requests_total`, `arc_query_file_time_pruning_anomalous_kept_total`, `arc_query_file_time_pruning_cap_fallback_total`, `arc_query_file_time_pruning_expanded_total`, `arc_query_file_time_pruning_files_dropped_total`, `arc_query_file_time_pruning_files_listed_total`, `arc_query_file_time_pruning_nothing_dropped_total`, `arc_query_file_time_pruning_passes_total`, `arc_query_file_time_pruning_zero_survivors_total`, `arc_query_fresh_flush_seconds`, `arc_query_fresh_flush_waiters`, `arc_slow_queries_total`, `arc_storage_invalid_path_quarantined_total`, `arc_storage_unaddressable_files`, `arc_tiering_cold_rows_missing_objects`, `arc_tiering_cold_rows_missing_objects_hot_copy`.
 
 <!-- end metrics -->
 
@@ -103,15 +112,15 @@ The lines are JSON with the same fields, but **mostly other words**: an alert on
 
 <!-- begin log: written by scripts/gaps.py -->
 
-Go Arc's source has 1177 messages of the levels warn, error and fatal; 130 of them are in the port word for word. From the jobs, Go Arc logs 145 different messages of level info or above, the port 44, and 31 are the same.
+Go Arc's source has 1177 messages of the levels warn, error and fatal; 115 of them are in the port word for word. From the jobs, Go Arc logs 145 different messages of level info or above, the port 44, and 31 are the same.
 
 <!-- end log -->
 
 | Go Arc | The port |
 |---|---|
 | `Flush failed; rows remain in the WAL and are replayed by …`, `Flush failed; rows without a WAL copy were lost` | `A flush failed: rows are not stored` |
-| `Arrow JSON query failed`, `Arrow query failed` and others, one for each route | `Request error` |
-| `Compaction job failed` | `A compaction job failed. A smaller one may succeed` |
+| `Arrow JSON query failed`, `Arrow query execution failed` and others, one for each route | `Request error` or `HTTP request error` |
+| `Compaction job failed` | `Compaction failed`; before a try with fewer files `A compaction job failed. A smaller one may succeed` |
 | `Slow query detected` | none |
 | `Arc started without a config file: …` | none |
 | `Authentication is DISABLED - all endpoints are public` | the same |
@@ -177,7 +186,7 @@ What no case covers yet is listed in [conformance.md](spec/conformance.md).
 | POST | `/api/v1/backup` | admin | yes |
 | DELETE | `/api/v1/backup/:id` | admin | yes |
 | GET | `/api/v1/backup/:id` | admin | yes |
-| POST | `/api/v1/backup/restore` | admin | yes |
+| POST | `/api/v1/backup/restore` | admin | **only answers 501** |
 | GET | `/api/v1/backup/status` | admin | yes |
 | GET | `/api/v1/backup/targets` | admin | yes |
 | POST | `/api/v1/backup/targets/check` | admin | yes |

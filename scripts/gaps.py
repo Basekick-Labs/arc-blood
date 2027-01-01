@@ -139,9 +139,11 @@ def reads_of(src, keys):
             # `$unit.enabled` says too little.
             if "_" not in lit.split(".")[-1]:
                 continue
-            rx = re.compile(re.sub(r"\\\$\\?\{?\w+\\?\}?", r"[a-z0-9_.]+", re.escape(lit)))
+            # What stands for the variable has to be a text of its own in the same unit or the app.
+            rx = re.compile(re.sub(r"\\\$\w+", "([a-z0-9_.]+)", re.escape(lit)))
+            near = "\n".join(t for g, t in src.items() if g.split("/")[:2] == f.split("/")[:2] or g.startswith("app/"))
             for k in keys:
-                if rx.fullmatch(k):
+                if (m := rx.fullmatch(k)) and all(f'"{part}"' in near for part in m.groups()):
                     out.setdefault(k, f)
         elif lit in keys:
             out[lit] = f
@@ -179,9 +181,12 @@ def unfed_metrics(src):
         at = m[1] if (m := re.search(r'"(arc_[a-z0-9_]+)', line)) else at
         for name in re.findall(r"\b[A-Z][A-Z0-9_]{3,}\b", line):
             family.setdefault(name, at)
+    others += "\n".join(re.findall(r"Metrics\.(?:add|set)\((\w+)", own))
     fed = {n for n in re.findall(r"(?m)^pub const ([A-Z0-9_]+):", own) if re.search(rf"\b{n}\b", others)}
     names = {family[n] for n in family} - {family[n] for n in fed if n in family}
-    return {n: f for n, f in family.items() if f in names}
+    out = {n: f for n, f in family.items() if f in names}
+    observed = set(re.findall(r"\.observe\(\.(\w+)", own + others))
+    return out | {h: name for name, h in re.findall(r'p\.histogram\("(\w+)".*?\.(\w+)\)', families) if h not in observed}
 
 
 def go_messages(src):
@@ -502,7 +507,7 @@ def main():
         # These fields belong to an engine that is not in the public source.
         for n in ("go", "port"):
             live[n + "-json"] = {k for k in live[n + "-json"] if "arcx" not in k}
-        result["still"] = sorted((k, v) for k, v in {**live["go-start"], **live["go-changed"]}.items() if v and never(k))
+        result["still"] = sorted((k, v) for k, v in live["go-changed"].items() if v and never(k) and "iceberg" not in k)
         result["answers"] = [(k, v, live["port-answers"][k]) for k, v in live["go-answers"].items()]
         result["log"] = {n: [[*k, v] for k, v in live[n + "-log"].items()] for n in ("go", "port")}
         result["with"] = [(k, v, live["port-with"][k]) for k, v in live["go-with"].items() if v[:3] != live["port-with"][k][:3]]
@@ -511,7 +516,7 @@ def main():
     result["json"] = [sorted(live.get("go-json", set()) - live.get("port-json", set())), sorted(live.get("port-json", set()) - live.get("go-json", set()))]
 
     everything = "\n".join(port.values())
-    result["same_messages"] = sum(text.split("%")[0].strip() != "" and text.split("%")[0] in everything for _, text, _ in go_messages(go))
+    result["same_messages"] = sum(f'"{text}"' in everything for _, text, _ in go_messages(go) if "%" not in text)
     pool = [(t, set(WORD.findall(t.lower()))) for text in port.values() for t in re.findall(r'"((?:[^"\\]|\\.){12,})"', text)]
     result["messages"] = [(level, f, text, *like(text, pool)) for level, text, f in go_messages(go)]
 
@@ -536,7 +541,7 @@ def main():
 def parent(key):
     """The setting that switches off what `key` belongs to, when that one cannot be used."""
     for rx, on in [
-        (r"iceberg\.", "iceberg.enabled"), (r"storage\.(azure|gcs)_", "storage.backend"), (r"tiered_storage\.cold\.(azure|gcs)_", "tiered_storage.cold.backend"), (r"tiered_storage\.migration_", "tiered_storage.enabled"),
+        (r"iceberg\.", "iceberg.enabled"), (r"storage\.(azure|gcs)_", "storage.backend"), (r"tiered_storage\.cold\.(azure|gcs|s3)_", "tiered_storage.cold.enabled"), (r"tiered_storage\.migration_", "tiered_storage.enabled"),
         (r"query\.fresh_flush_", "query.fresh_flush_enabled"), (r"query\.s3_cache_", "query.enable_s3_cache"), (r"ingest\.write_admission_", "ingest.max_write_bytes_in_flight"),
     ]:
         if re.match(rx, key) and key != on:
@@ -544,8 +549,14 @@ def parent(key):
     return None
 
 
-# Go Arc reads these and does nothing with them, or only in a cluster.
-NOTHING_IN_GO = r"cache\.|compaction\.completion_|database\.enable_wal$|ingest\.shard_count$"
+# The port checks or shows these and does nothing else with them. Found by reading; no search can tell.
+ONLY_CHECKED = ["ingest.wait_visible_min_interval_ms", "tiered_storage.cold.backend", "tiered_storage.cold.enabled", "tiered_storage.default_hot_max_age_days", "tiered_storage.migration_timeout"]
+# These are on by default, so the start always says it.
+ALWAYS_SAID = ["continuous_query.enabled"]
+# Routes that are there and only answer 501.
+NOT_DONE = [("POST", "/api/v1/backup/restore")]
+# Go Arc reads these and does nothing with them, or only in a cluster. Also found by reading.
+NOTHING_IN_GO = r"cache\.|compaction\.completion_|database\.enable_wal$"
 
 
 def render(doc, r, live):
@@ -556,13 +567,15 @@ def render(doc, r, live):
     code = lambda names: ", ".join(f"`{n}`" for n in names) or "none"
 
     words = {"there": "yes", "missing": "**no**", "not in the server": "**no**: written, but the server does not have it", "other login": "**other login**", "not in Go's server": "not in Go's", "only here": "only here"}
-    text = write_part(text, "routes", table(["Method", "Route", "Who may use it", "In the port"], [(m, f"`{p}`", g or o, words[s]) for m, p, s, g, o in r["routes"]]))
+    text = write_part(text, "routes", table(["Method", "Route", "Who may use it", "In the port"], [(m, f"`{p}`", g or o, "**only answers 501**" if (m, p) in NOT_DONE else words[s]) for m, p, s, g, o in r["routes"]]))
 
-    groups = {"stops": [], "says": [], "child": [], "go": [], "silent": [], "read": []}
+    groups = {"stops": [], "says": [], "checked": [], "child": [], "go": [], "silent": [], "read": []}
     for key, _, tried, read in r["settings"]:
         if tried == "refused":
             groups["stops"].append(key)
-        elif key in r["no_effect"]:
+        elif key in ONLY_CHECKED:
+            groups["checked"].append(key)
+        elif key in r["no_effect"] or key in ALWAYS_SAID:
             groups["says"].append(key)
         elif read or tried == "stops":
             groups["read"].append(key)
@@ -575,6 +588,7 @@ def render(doc, r, live):
         children.setdefault(parent(key), []).append(key)
     body = table(["What happens when it is set", "Keys"], [
         ("**No effect, and nothing says so**", code(groups["silent"])), ("No effect or a part of it, and the start says so", code(groups["says"])), ("The start is refused", code(groups["stops"])),
+        ("Only checked or shown, by itself without an effect", code(groups["checked"])),
         *[(f"No effect, belongs to `{on}`", code(keys)) for on, keys in sorted(children.items())],
         ("No effect in Go Arc either, or only in a cluster", code(groups["go"])), ("The port reads it", f"the other {len(groups['read'])}"),
     ])
@@ -585,9 +599,9 @@ def render(doc, r, live):
     body += table(["Request", "Go Arc", "The port"], [(f"`{k}`", *(f"{v[0]}" + (f", adds `{' '.join(filter(None, v[1:3]))}`" if v[1] or v[2] else "") for v in (g, o))) for k, g, o in r["with"]]) if r["with"] else "No request with such a header is answered differently."
     text = write_part(text, "headers", body)
 
-    off = r"arc_(cluster|edgesync|flight|standby|stream_takeover|origin_stream|manifest_repair|reconciliation|stale_local|telemetry)"
+    off = r"arc_(cluster|edgesync|flight|standby|stream_takeover|origin_stream|manifest_repair|reconciliation|stale_local|telemetry|wal_(coverage|parked|registered|held)|compaction_(finished|wedged)|query_(cold_mark|cold_unlisted|days_read)|tiering_cold_rows_retired)"
     zero = sorted({m for _, m in r["unfed"] if m and not re.match(off, m)})
-    body = "Shown by both, and moved by the jobs only in Go Arc: " + code(k for k, _ in r["still"]) + ". Fields of `/api/v1/metrics` that only Go Arc has: " + code(r["json"][0]) + ".\n\nShown by the port, but nothing in its source ever changes them, without those of clustering, edge sync and Flight SQL: " + code(zero) + "."
+    body = "Shown by both, and moved by the jobs only in Go Arc (Iceberg, which is on only there, is left out): " + code(k for k, _ in r["still"]) + ". Fields of `/api/v1/metrics` that only Go Arc has: " + code(r["json"][0]) + ".\n\nShown by the port, but nothing in its source ever changes them, without those that are only for a cluster, edge sync or Flight SQL: " + code(zero) + "."
     text = write_part(text, "metrics", body)
 
     logs = {n: {(lv, m) for lv, m, _ in r["log"][n]} for n in ("go", "port")}
