@@ -87,7 +87,7 @@ def served(space, **more):
         assert arc.ask('GET', '/iceberg/v1/config', token='')[0] == 401
         try: arc.catalog('no-such-token').list_namespaces(); raise AssertionError('a wrong token was let in')
         except UnauthorizedError: pass
-        status, body = arc.ask('POST', '/api/v1/auth/tokens', json.dumps({'name': 'writer', 'permissions': ['write']}))
+        status, body = arc.ask('POST', '/api/v1/auth/tokens', json.dumps({'name': 'writer', 'permissions': ['write']}), **{'Content-Type': 'application/json'})
         assert status in (200, 201), (status, body)
         assert arc.ask('GET', '/iceberg/v1/namespaces/%s/tables/cpu' % space, token=json.loads(body)['token'])[0] == 403
         status, body = arc.ask('POST', '/iceberg/v1/namespaces', '{}')
