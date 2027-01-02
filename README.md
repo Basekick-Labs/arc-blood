@@ -62,6 +62,8 @@ curl localhost:8000/health
 
 `ARC_SERVER_PORT` changes the port.
 
+[`arc.toml`](arc.toml) has the settings of Arc's own sample file that differ from the built-in defaults, such as the size of the write buffers. The server reads it when it starts in this directory. Started elsewhere without a file, it uses the defaults.
+
 ## Layout
 
 | Path | Contents |
